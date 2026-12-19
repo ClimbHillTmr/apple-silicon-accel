@@ -77,8 +77,6 @@ def _numpy_conv2d_nchw(
     else:
         x_pad = x
 
-    out_h = (x_pad.shape[2] - kh) // stride + 1
-    out_w = (x_pad.shape[3] - kw) // stride + 1
     windows = np.lib.stride_tricks.sliding_window_view(x_pad, (kh, kw), axis=(2, 3))
     windows = windows[:, :, ::stride, ::stride, :, :]
     # windows: (B, I, out_h, out_w, kh, kw), weight: (O, I, kh, kw)

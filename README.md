@@ -20,6 +20,8 @@ Porting PyTorch, scientific computing, vision, or diffusion/flow-matching worklo
 
 ```text
 apple-silicon-accel/
+├── .github/workflows/ci.yml               # Linux + Apple Silicon (macOS arm64) CI matrix
+├── CITATION.cff                           # CFF 1.2.0 academic & Zenodo citation metadata
 ├── pyproject.toml                         # Package & CLI: `apple-silicon-accel-mcp`
 ├── skills/
 │   └── apple-silicon-accel/
@@ -40,7 +42,8 @@ apple-silicon-accel/
 │       └── metal_kernel_bench.py          # Isolated mx.fast.metal_kernel JIT parity + bandwidth runner
 └── tests/
     ├── test_mps_stride_trap_regression.py # Regression suite for the MPS sliced-weight outer-stride trap
-    └── test_mcp_tools_mvp.py              # Unit & integration tests across all 6 FastMCP tools
+    ├── test_mcp_tools_mvp.py              # Unit & integration tests across all 6 FastMCP tools
+    └── test_release_contracts.py          # SKILL.md, CITATION.cff, and version-sync release gates
 ```
 
 ## The 6 Core FastMCP Tools
@@ -151,6 +154,20 @@ PYTHONPATH=src python3 -m apple_silicon_accel_mcp.server --dump-probe
 
 # 2. 运行 MPS 步幅陷阱回归测试与 6 大 MCP 工具完整测试集
 PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+## Citation / 学术与工程引用
+
+This repository ships a standard `CITATION.cff` (`v1.2.0`) recognized natively by GitHub's **"Cite this repository"** sidebar button and Zenodo DOI archiving:
+
+```bibtex
+@software{guo2026applesiliconaccel,
+  author       = {Guo, Qi},
+  title        = {{apple-silicon-accel: Agent Skill and User-Space FastMCP Server for Roofline Acceleration and Fail-Closed Numerical Parity on Apple Silicon}},
+  year         = {2026},
+  version      = {0.1.0},
+  license      = {MIT}
+}
 ```
 
 ## License

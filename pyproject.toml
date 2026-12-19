@@ -23,6 +23,22 @@ keywords = [
   "agent-skills",
   "roofline"
 ]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: MacOS X",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: System :: Hardware",
+]
 dependencies = [
   "mcp>=1.9.0",
   "numpy>=1.24.0",
@@ -34,6 +50,8 @@ mlx = ["mlx>=0.20.0; platform_system == 'Darwin' and platform_machine == 'arm64'
 coreml = ["coremltools>=8.0; platform_system == 'Darwin'"]
 dev = [
   "pytest>=8.0.0",
+  "pyyaml>=6.0",
+  "ruff>=0.8.0",
 ]
 
 [project.scripts]
@@ -45,3 +63,11 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.ruff]
+line-length = 108
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]

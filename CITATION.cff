@@ -1,0 +1,28 @@
+cff-version: "1.2.0"
+title: "apple-silicon-accel: Agent Skill and User-Space FastMCP Server for Roofline Acceleration and Fail-Closed Numerical Parity on Apple Silicon"
+message: "If you use this software in academic research or engineering workflows, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: Guo
+    given-names: Qi
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-19"
+keywords:
+  - apple-silicon
+  - metal
+  - mlx
+  - pytorch-mps
+  - coreml
+  - apple-neural-engine
+  - model-context-protocol
+  - agent-skills
+  - roofline-model
+  - numerical-parity
+abstract: >-
+  Dual-engine open-source toolkit combining a reusable Agent Skill (SKILL.md) and a
+  macOS user-space FastMCP server for diagnosing, accelerating, and numerically verifying
+  PyTorch, MLX, Metal Shading Language (MSL), and Core ML Apple Neural Engine (ANE)
+  workloads across Apple Silicon (M1-M5). Bypasses coding-agent sandbox GPU isolation
+  while enforcing fail-closed CPU float32 numerical parity and catching silent PyTorch
+  MPS non-contiguous weight-stride corruptions.

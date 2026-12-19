@@ -7,7 +7,6 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-
 _ANE_BLOCKER_OPS: dict[str, str] = {
     "nonzero": "Data-dependent output shape forces Core ML execution onto CPU.",
     "masked_select": "Dynamic boolean indexing breaks static ANE graph compilation.",

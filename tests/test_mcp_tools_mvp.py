@@ -9,8 +9,6 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-import numpy as np
-
 from apple_silicon_accel_mcp import server
 from apple_silicon_accel_mcp.hardware import compute_slc_micro_batch, lookup_chip_roofline_spec
 from apple_silicon_accel_mcp.roofline_bench import compute_roofline_metrics
