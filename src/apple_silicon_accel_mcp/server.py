@@ -155,14 +155,16 @@ def profile_ane_placement(
     entrypoint: str | None = None,
     source_code: str | None = None,
     input_shape: list[int] | None = None,
+    input_shapes: list[list[int]] | None = None,
     compute_units: str = "ALL",
 ) -> dict[str, Any]:
-    """Audit PyTorch modules for Core ML Apple Neural Engine (ANE) static readiness and live MLComputePlan operator residency across ANE, GPU, and CPU."""
+    """Audit PyTorch modules for Core ML Apple Neural Engine (ANE) static readiness, MIL op histogram, FP16 parity, and live MLComputePlan operator residency across ANE, GPU, and CPU."""
     return _profile_ane_placement(
         script_path=script_path,
         entrypoint=entrypoint,
         source_code=source_code,
         input_shape=input_shape,
+        input_shapes=input_shapes,
         compute_units=compute_units,
     )
 

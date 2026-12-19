@@ -29,6 +29,7 @@ def analyze_ane_static_readiness(
     conv2d_count = 0
     conv1x1_count = 0
     linear_count = 0
+    groupnorm_count = 0
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -41,7 +42,6 @@ def analyze_ane_static_readiness(
             )
             if fname == "Conv2d":
                 conv2d_count += 1
-                # Check if kernel_size == 1 or (1, 1)
                 is_1x1 = False
                 if len(node.args) >= 3 and isinstance(node.args[2], ast.Constant):
                     if node.args[2].value == 1:
@@ -59,12 +59,21 @@ def analyze_ane_static_readiness(
                     {
                         "line": getattr(node, "lineno", 1),
                         "issue": "nn.Linear detected",
-                        "fix": "Replace spatial/token nn.Linear(in_c, out_c) with nn.Conv2d(in_c, out_c, kernel_size=1) over 4D BC1S tensors for peak ANE residency.",
+                        "fix": "Replace spatial/token nn.Linear(in_c, out_c) with nn.Conv2d(in_c, out_c, kernel_size=1) over 4D BC1S tensors (or pre-fold static FiLM projections) for peak ANE residency.",
+                    }
+                )
+
+            elif fname in {"GroupNorm", "group_norm"}:
+                groupnorm_count += 1
+                advisories.append(
+                    {
+                        "line": getattr(node, "lineno", 1),
+                        "issue": "nn.GroupNorm lowers to 5D [B, G, C//G, H, W] reshape + reduce_mean in Core ML MIL",
+                        "fix": "For Core ML ANE export, implement GroupNorm in strictly 4D `[B, G, C//G, H*W]` layout and fold FiLM `(1 + scale), shift` into its affine weights.",
                     }
                 )
 
             elif fname in _ANE_BLOCKER_OPS:
-                # Special-case 3-arg static torch.where(cond, x, y), which IS ANE-compatible
                 if fname == "where" and len(node.args) == 3:
                     continue
                 blockers.append(
@@ -124,6 +133,7 @@ def analyze_ane_static_readiness(
             "conv2d_total": conv2d_count,
             "conv2d_1x1": conv1x1_count,
             "linear_total": linear_count,
+            "groupnorm_total": groupnorm_count,
         },
         "shape_diagnostics": shape_diagnostics,
         "blockers": blockers,
@@ -131,21 +141,35 @@ def analyze_ane_static_readiness(
     }
 
 
+def _export_pytorch_for_coreml(torch: Any, model_cpu: Any, sample_inputs: tuple[Any, ...]) -> Any:
+    """Export PyTorch model via `torch.jit.trace` (PyTorch <=2.7) or `torch.export` (PyTorch >=2.8)."""
+    if hasattr(torch.jit, "trace") and callable(getattr(torch.jit, "trace", None)):
+        return torch.jit.trace(model_cpu, sample_inputs)
+    if hasattr(torch, "export") and hasattr(torch.export, "export"):
+        exported = torch.export.export(model_cpu, sample_inputs)
+        if hasattr(exported, "run_decompositions"):
+            exported = exported.run_decompositions({})
+        return exported
+    raise RuntimeError(f"PyTorch {torch.__version__} exposes neither torch.jit.trace nor torch.export.export")
+
+
 def profile_ane_placement(
     script_path: str | None = None,
     entrypoint: str | None = None,
     source_code: str | None = None,
     input_shape: list[int] | None = None,
+    input_shapes: list[list[int]] | None = None,
     compute_units: str = "ALL",
 ) -> dict[str, Any]:
     """Audit Core ML Apple Neural Engine (ANE) operator placement for a PyTorch module.
 
     Always runs a deterministic static ANE readiness audit first. When `script_path`,
-    `entrypoint`, `torch`, and `coremltools` are available in macOS user space, exports a
-    temporary FP16 `.mlpackage` and inspects `MLComputePlan` operator device residency across
-    `ANE` (NeuralEngine), `GPU`, and `CPU`.
+    `entrypoint`, `torch`, and `coremltools` are available, exports a temporary FP16
+    `.mlpackage` (`macOS14` target), extracts the MIL op histogram, checks FP16 numerical
+    parity against CPU `float32`, and inspects `MLComputePlan` residency across `ANE`, `GPU`, and `CPU`.
     """
-    shape = input_shape or [1, 32, 1, 256]
+    resolved_shapes = input_shapes or ([input_shape] if input_shape else [[1, 32, 1, 256]])
+    primary_shape = resolved_shapes[0]
 
     if source_code is None and script_path is not None:
         p = Path(script_path).expanduser().resolve()
@@ -156,7 +180,7 @@ def profile_ane_placement(
     if source_code is None:
         raise ValueError("Provide either script_path or source_code.")
 
-    static_audit = analyze_ane_static_readiness(source_code=source_code, input_shape=shape)
+    static_audit = analyze_ane_static_readiness(source_code=source_code, input_shape=primary_shape)
 
     if not script_path or not entrypoint:
         return {
@@ -192,10 +216,12 @@ def profile_ane_placement(
             "static_readiness": static_audit,
         }
 
+    torch.manual_seed(42)
     model_cpu = model.eval().to(device="cpu", dtype=torch.float32)
-    sample = torch.randn(*shape, dtype=torch.float32)
+    samples = tuple(torch.randn(*s, dtype=torch.float32) for s in resolved_shapes)
     with torch.no_grad():
-        traced = torch.jit.trace(model_cpu, sample)
+        ref_out = model_cpu(*samples)
+        exported_prog = _export_pytorch_for_coreml(torch, model_cpu, samples)
 
     cu_map = {
         "ALL": ct.ComputeUnit.ALL,
@@ -204,21 +230,54 @@ def profile_ane_placement(
         "CPU_ONLY": ct.ComputeUnit.CPU_ONLY,
     }
     target_cu = cu_map.get(compute_units.upper(), ct.ComputeUnit.ALL)
+    deploy_target = getattr(ct.target, "macOS14", None)
 
     with tempfile.TemporaryDirectory(prefix="ane_audit_") as tmp_dir:
         pkg_path = Path(tmp_dir) / "candidate.mlpackage"
-        mlmodel = ct.convert(
-            traced,
-            convert_to="mlprogram",
-            inputs=[ct.TensorType(name="x", shape=tuple(shape), dtype=np.float16)],
-            compute_precision=ct.precision.FLOAT16,
-            compute_units=target_cu,
-        )
+        convert_kwargs: dict[str, Any] = {
+            "convert_to": "mlprogram",
+            "compute_precision": ct.precision.FLOAT16,
+            "compute_units": target_cu,
+        }
+        if deploy_target is not None:
+            convert_kwargs["minimum_deployment_target"] = deploy_target
+        if hasattr(torch.jit, "ScriptModule") and isinstance(exported_prog, torch.jit.ScriptModule):
+            convert_kwargs["inputs"] = [
+                ct.TensorType(name=f"in_{i}", shape=tuple(s), dtype=np.float32)
+                for i, s in enumerate(resolved_shapes)
+            ]
+
+        mlmodel = ct.convert(exported_prog, **convert_kwargs)
         mlmodel.save(str(pkg_path))
 
-        # Inspect MLComputePlan if available in coremltools >= 8 (macOS 14.4+)
+        # Extract MIL op histogram
+        mil_op_histogram: dict[str, int] = {}
+        try:
+            prog = getattr(mlmodel, "_mil_program", None)
+            if prog is not None:
+                for fn in prog.functions.values():
+                    for op in fn.operations:
+                        if op.op_type != "const":
+                            mil_op_histogram[op.op_type] = mil_op_histogram.get(op.op_type, 0) + 1
+        except Exception:
+            pass
+
+        # Optional FP16 Core ML prediction parity check against PyTorch CPU fp32
+        fp16_parity_rmse: float | None = None
+        try:
+            spec_inputs = [inp.name for inp in mlmodel.get_spec().description.input]
+            feed = {name: samples[idx].numpy() for idx, name in enumerate(spec_inputs)}
+            pred_dict = mlmodel.predict(feed)
+            pred_arr = np.asarray(next(iter(pred_dict.values())), dtype=np.float32)
+            ref_arr = ref_out.detach().cpu().numpy().astype(np.float32)
+            if pred_arr.shape == ref_arr.shape:
+                fp16_parity_rmse = float(np.sqrt(np.mean((pred_arr - ref_arr) ** 2)))
+        except Exception:
+            fp16_parity_rmse = None
+
         placement_counts = {"ANE": 0, "GPU": 0, "CPU": 0, "UNKNOWN": 0}
-        cpu_fallback_ops: list[dict[str, Any]] = []
+        cpu_fallback_ops: dict[str, int] = {}
+        ane_resident_ops: dict[str, int] = {}
         plan_supported = False
 
         try:
@@ -227,36 +286,62 @@ def profile_ane_placement(
             compiled_url = mlmodel.get_compiled_model_path()
             if compiled_url:
                 plan = MLComputePlan.load_from_path(compiled_url, compute_units=target_cu)
-                prog = plan.model_structure.program
-                main_fn = prog.functions.get("main")
+                c_prog = plan.model_structure.program
+                main_fn = c_prog.functions.get("main")
                 if main_fn is not None:
                     plan_supported = True
                     for op in main_fn.block.operations:
+                        op_name = getattr(op, "operator_name", "unknown")
+                        if op_name == "const":
+                            continue
                         usage = plan.get_compute_device_usage_for_mlprogram_operation(op)
                         pref = getattr(usage, "preferred_compute_device", None)
                         dev_cls = type(pref).__name__.lower() if pref is not None else ""
                         if "neuralengine" in dev_cls:
                             placement_counts["ANE"] += 1
+                            ane_resident_ops[op_name] = ane_resident_ops.get(op_name, 0) + 1
                         elif "gpu" in dev_cls:
                             placement_counts["GPU"] += 1
                         elif "cpu" in dev_cls:
                             placement_counts["CPU"] += 1
-                            cpu_fallback_ops.append({"op_type": getattr(op, "operator_name", "unknown")})
+                            cpu_fallback_ops[op_name] = cpu_fallback_ops.get(op_name, 0) + 1
                         else:
                             placement_counts["UNKNOWN"] += 1
         except Exception:
             plan_supported = False
 
-        total_ops = sum(placement_counts.values())
-        ane_ratio = round(100.0 * placement_counts["ANE"] / total_ops, 2) if total_ops > 0 else None
+        non_unknown_ops = placement_counts["ANE"] + placement_counts["GPU"] + placement_counts["CPU"]
+        ane_ratio = (
+            round(100.0 * placement_counts["ANE"] / non_unknown_ops, 2)
+            if non_unknown_ops > 0
+            else None
+        )
+        sandbox_ane_blocked = bool(
+            plan_supported
+            and non_unknown_ops > 0
+            and placement_counts["ANE"] == 0
+            and placement_counts["GPU"] == 0
+            and not torch.backends.mps.is_available()
+        )
 
         return {
-            "status": "OK" if plan_supported else "EXPORTED_WITHOUT_COMPUTE_PLAN",
+            "status": "SANDBOX_CPU_ONLY"
+            if sandbox_ane_blocked
+            else ("OK" if plan_supported else "EXPORTED_WITHOUT_COMPUTE_PLAN"),
             "compute_units": compute_units.upper(),
-            "input_shape": shape,
+            "input_shapes": resolved_shapes,
+            "mil_op_histogram": mil_op_histogram,
+            "coreml_fp16_parity_rmse_vs_cpu_fp32": fp16_parity_rmse,
             "compute_plan_supported": plan_supported,
             "placement_counts": placement_counts if plan_supported else None,
             "ane_op_percentage": ane_ratio,
-            "cpu_fallback_ops": cpu_fallback_ops[:25],
+            "ane_resident_ops": ane_resident_ops,
+            "cpu_fallback_ops": cpu_fallback_ops,
+            "sandbox_note": (
+                "Seatbelt sandbox blocked IOSurface / ANECompilerService (both GPU and ANE reported 0 ops). "
+                "Run `apple-silicon-accel-mcp` in macOS user space to query true ANE hardware residency."
+                if sandbox_ane_blocked
+                else None
+            ),
             "static_readiness": static_audit,
         }
