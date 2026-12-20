@@ -21,5 +21,5 @@ The format follows [Keep a Changelog], and this project adheres to Semantic Vers
 - **Empirical M4 Hardware Validation & Unified-Memory Bandwidth Contention Law**:
   - Proven `3.57×` (`Heun`, `73.95 s -> 20.74 s`, `2.49 TFLOP/s`) and `6.76×` (`AB2`, `73.95 s -> 10.94 s`, `2.51 TFLOP/s`) zero-retraining speedup over PyTorch MPS `fp32` (`16.65×–31.58×` over CPU `fp32`) on a fanless M4 MacBook Air (`120 GB/s`, `12 MiB` SLC) reconstructing real `512×512` Bruker AFM scans with `0.0 nm` hard-anchor error.
   - Quantified and codified the `+41%` ANE packet slowdown (`1,367 ms -> 1,925 ms/pkt`) caused by concurrent Metal GPU DRAM contention when active feature maps exceed `0.5 × SLC` on `< 200 GB/s` base memory buses.
-- **Release Quality & CI Matrix**:
-  - PEP 561 `py.typed` typing marker, `CITATION.cff` (`v1.2.0`), bilingual (English + Simplified Chinese) documentation, and 4-job GitHub Actions CI matrix across Linux and Apple Silicon (`macos-14`, Python `3.10–3.13`).
+- **Release Quality, CI Matrix & OIDC PyPI Publishing**:
+  - PEP 561 `py.typed` typing marker, `CITATION.cff` (`v1.2.0`), bilingual (English + Simplified Chinese) documentation, 4-job GitHub Actions CI matrix (`ci.yml`), and OIDC Trusted Publishing workflow (`release.yml` with PEP 740 build provenance attestations and automatic `CHANGELOG.md` GitHub Release asset attachment).

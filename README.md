@@ -70,7 +70,9 @@ Slicing a `Conv2d` weight tensor along input channels—such as `w_dyn = self.st
 
 ```text
 apple-silicon-accel/
-├── .github/workflows/ci.yml               # Linux + Apple Silicon (macos-14, Py 3.10-3.13) CI matrix
+├── .github/workflows/
+│   ├── ci.yml                             # Linux + Apple Silicon (macos-14, Py 3.10-3.13) CI matrix
+│   └── release.yml                        # OIDC Trusted Publishing (PyPI + PEP 740 attestations + GitHub Release)
 ├── CHANGELOG.md                           # Keep-a-Changelog release notes
 ├── CITATION.cff                           # CFF 1.2.0 GitHub & Zenodo citation metadata
 ├── MANIFEST.in                            # Source distribution packaging rules

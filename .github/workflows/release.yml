@@ -1,0 +1,170 @@
+name: Release & Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify and build (e.g. v0.1.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: pypi-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Verify Tag Parity, Test & Build Distributions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package, linter & test dependencies
+        run: |
+          uv venv
+          uv pip install -e ".[dev]"
+
+      - name: Run Ruff & pytest release gates
+        run: |
+          uv run ruff check src tests
+          uv run pytest -v
+
+      - name: Enforce Fail-Closed Git Tag vs. Package Version Parity
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          uv run python - << 'EOF'
+          import os
+          from pathlib import Path
+          import tomllib
+          import yaml
+          import apple_silicon_accel_mcp
+
+          raw_tag = os.environ["RAW_TAG"].strip()
+          if not raw_tag.startswith("v"):
+              raise SystemExit(f"Release tag must start with 'v', got: {raw_tag!r}")
+          expected_ver = raw_tag[1:]
+
+          pyproject_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          cff_ver = yaml.safe_load(Path("CITATION.cff").read_text(encoding="utf-8"))["version"]
+          init_ver = apple_silicon_accel_mcp.__version__
+
+          versions = {
+              "git_tag": expected_ver,
+              "pyproject.toml": pyproject_ver,
+              "CITATION.cff": cff_ver,
+              "__init__.__version__": init_ver,
+          }
+          if len(set(versions.values())) != 1:
+              raise SystemExit(f"Version mismatch detected across release artifacts: {versions}")
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          if f"## [{expected_ver}]" not in changelog:
+              raise SystemExit(f"CHANGELOG.md missing section '## [{expected_ver}]'")
+
+          print(f"Verified exact version parity across tag and metadata: v{expected_ver}")
+          EOF
+
+      - name: Build wheel and sdist
+        run: |
+          rm -rf dist
+          uv build
+          uv pip install twine
+          uv run twine check dist/*
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  attach-github-release:
+    name: Create or Attach Assets to GitHub Release
+    needs: [build-and-verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository for CHANGELOG extraction
+        uses: actions/checkout@v4
+
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Extract release notes for tag from CHANGELOG.md
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - << 'EOF'
+          import os
+          import re
+          from pathlib import Path
+
+          ver = os.environ["TAG_NAME"].lstrip("v")
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+          match = re.search(pattern, text, flags=re.MULTILINE | re.DOTALL)
+          notes = match.group(1).strip() if match else f"Release v{ver}"
+          Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          EOF
+
+      - name: Upload wheel and sdist to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" dist/* --clobber
+          else
+            gh release create "${TAG_NAME}" dist/* \
+              --title "apple-silicon-accel ${TAG_NAME}" \
+              --notes-file release_notes.md
+          fi
+
+  publish-pypi:
+    name: Publish to PyPI via OIDC Trusted Publishing
+    needs: [build-and-verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish distributions to PyPI (OIDC + PEP 740 Attestations)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          attestations: true
+          skip-existing: true
