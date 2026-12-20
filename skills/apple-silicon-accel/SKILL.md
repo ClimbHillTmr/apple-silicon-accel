@@ -51,13 +51,13 @@ When `GroupNorm + SiLU + FiLM` or custom stencils remain bandwidth-bound across 
 2. Write a single-pass threadgroup-memory kernel via `mx.fast.metal_kernel` that computes group mean/variance via `simd_sum`, normalizes in registers, applies `FiLM` `(1 + gamma) * h + beta`, and applies `SiLU` before writing to device memory once.
 3. Validate correctness and speedup with `bench_custom_metal_kernel` before integrating into production code.
 
-### 5. Wake the 16-Core ANE via Core ML Co-Execution
+### 5. Wake the 16-Core ANE via Core ML Dispatch & Bandwidth-Gated Co-Execution
 
 On Apple Silicon, leaving workloads purely on MPS/MLX leaves the 16-core Apple Neural Engine idle (`references/coreml-ane-dispatch.md`):
 
-1. Refactor static-shape dense or attention/backbone blocks to 4D `BC1S` (`[B, C, 1, H*W]`) tensors using `nn.Conv2d(..., kernel_size=1)` instead of `nn.Linear`, and split multi-head `einsum` patterns following Apple's ANE transformer conventions.
-2. Export candidate subgraphs with `coremltools` (`compute_precision=ct.precision.FLOAT16`, `compute_units=ct.ComputeUnit.ALL`) and run `profile_ane_placement` to verify operators land on `ANE` rather than falling back to `CPU`.
-3. Pipeline heterogeneous execution across Unified Memory: keep dynamic control flow, FFTs, and boundary projections on GPU/MLX while overlapping static backbone blocks on ANE.
+1. Refactor static-shape dense or attention/backbone blocks to 4D `BC1S` (`[B, C, 1, H*W]`) tensors using `nn.Conv2d(..., kernel_size=1)` instead of `nn.Linear`, rewrite 5D `GroupNorm` into strictly 4D `[B, G, C//G, H*W]` with `rsqrt`, and pre-fold step-invariant FiLM tables.
+2. Export candidate subgraphs with `coremltools` (`compute_precision=ct.precision.FLOAT16`, `compute_units=ct.ComputeUnit.CPU_AND_NE`) and run `profile_ane_placement` to verify `0` `linear` ops and `0` 5D reshapes in the MIL graph.
+3. Gate **Pure-4D ANE vs. GPU+ANE Co-Execution** by unified memory bandwidth (`references/coreml-ane-dispatch.md`): on base `120-153 GB/s` chips when active feature maps exceed `0.5 * SLC`, dedicated **Pure-4D 16-Core ANE (`CPU_AND_NE`)** beats `ANE + GPU` co-execution by avoiding `~30%-40%` shared-DRAM bus contention; use ETA-gated `ANE + MLX` co-execution only when tensors fit inside SLC or on `>= 273 GB/s` Pro/Max/Ultra tiers.
 4. Apply chip-generation routing (`references/m4-vs-m5-roofline.md`): prioritize Core ML ANE offload on M1-M4 (`Apple7`-`Apple9`), and prioritize Metal 4 / MLX GPU tensor-op fusion on M5 (`Apple10`, where per-core GPU Neural Accelerators deliver 3x-4x higher FP16/INT8 matrix throughput directly inside GPU shaders).
 
 ## Gotchas
