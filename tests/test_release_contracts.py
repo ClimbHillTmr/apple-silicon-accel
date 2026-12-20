@@ -1,4 +1,4 @@
-"""Release contract tests for CITATION.cff, GitHub Actions CI, pyproject.toml, and SKILL.md."""
+"""Release contract tests for CITATION.cff, CHANGELOG.md, PEP 561 py.typed, CI, pyproject.toml, and SKILL.md."""
 
 from __future__ import annotations
 
@@ -13,12 +13,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestReleaseContracts(unittest.TestCase):
-    """Ensure release metadata, SKILL.md budget, and CI workflows stay synchronized."""
+    """Ensure release metadata, SKILL.md budget, PEP 561 typing, CHANGELOG, and CI stay synchronized."""
 
-    def test_pyproject_and_package_version_match(self) -> None:
+    def test_pyproject_package_version_and_pep561_marker(self) -> None:
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         pkg_version = pyproject["project"]["version"]
         self.assertEqual(pkg_version, apple_silicon_accel_mcp.__version__)
+        self.assertTrue(
+            (ROOT / "src" / "apple_silicon_accel_mcp" / "py.typed").is_file(),
+            "Missing PEP 561 py.typed marker",
+        )
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn(f"## [{pkg_version}]", changelog)
 
     def test_skill_md_budget_and_references_exist(self) -> None:
         skill_dir = ROOT / "skills" / "apple-silicon-accel"
@@ -47,7 +53,6 @@ class TestReleaseContracts(unittest.TestCase):
         try:
             import yaml  # type: ignore[import-not-found]
         except Exception:
-            # Fallback line-level check in bare stdlib environments without PyYAML
             cff_text = cff_path.read_text(encoding="utf-8")
             self.assertIn('cff-version: "1.2.0"', cff_text)
             self.assertIn(f'version: "{apple_silicon_accel_mcp.__version__}"', cff_text)

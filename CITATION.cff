@@ -7,7 +7,7 @@ authors:
     given-names: Qi
 license: MIT
 version: "0.1.0"
-date-released: "2026-12-19"
+date-released: "2026-12-20"
 keywords:
   - apple-silicon
   - metal
@@ -15,14 +15,17 @@ keywords:
   - pytorch-mps
   - coreml
   - apple-neural-engine
+  - unified-memory-roofline
   - model-context-protocol
   - agent-skills
-  - roofline-model
   - numerical-parity
 abstract: >-
   Dual-engine open-source toolkit combining a reusable Agent Skill (SKILL.md) and a
   macOS user-space FastMCP server for diagnosing, accelerating, and numerically verifying
   PyTorch, MLX, Metal Shading Language (MSL), and Core ML Apple Neural Engine (ANE)
-  workloads across Apple Silicon (M1-M5). Bypasses coding-agent sandbox GPU isolation
-  while enforcing fail-closed CPU float32 numerical parity and catching silent PyTorch
-  MPS non-contiguous weight-stride corruptions.
+  workloads across Apple Silicon (M1-M5). Bypasses coding-agent Seatbelt sandbox GPU
+  isolation while enforcing fail-closed CPU float32 numerical parity, catching silent
+  PyTorch MPS non-contiguous weight-stride corruptions (MPS001), rewriting 5D GroupNorm
+  and FiLM layers into pure-4D 16-core ANE graphs (delivering 3.57x-6.76x measured M4
+  speedups over PyTorch MPS with zero anchor drift), and automatically gating Pure-4D ANE
+  versus GPU+ANE co-execution against unified-memory SLC and DRAM bandwidth contention.

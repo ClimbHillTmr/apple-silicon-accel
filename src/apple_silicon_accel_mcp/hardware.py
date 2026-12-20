@@ -1,4 +1,4 @@
-"""Apple Silicon hardware Roofline probe, SLC cache estimator, and thermal sensor."""
+"""Apple Silicon hardware Roofline probe, SLC cache estimator, bandwidth contention gate, and thermal sensor."""
 
 from __future__ import annotations
 
@@ -60,6 +60,11 @@ _THERMAL_STATE_LABELS: dict[int, str] = {
     2: "serious",
     3: "critical",
 }
+
+# Dual-engine (16-Core ANE + Metal GPU) co-execution unified memory bandwidth floor in GB/s.
+# Below 200 GB/s (M1-M4 Base, M3 Pro 153.6 GB/s), out-of-SLC workloads suffer ~30%-40% ANE
+# DRAM bus contention when Metal GPU runs concurrently.
+DUAL_ENGINE_BANDWIDTH_FLOOR_GBPS: float = 200.0
 
 # Known fanless MacBook Air hardware model identifiers across M1..M5 generations.
 _FANLESS_MAC_MODELS: set[str] = {
@@ -141,6 +146,88 @@ def lookup_chip_roofline_spec(brand: str, gpu_cores: int | None = None) -> ChipR
             spec.has_gpu_neural_accelerators,
         )
     return spec
+
+
+def classify_memory_bandwidth_tier(bandwidth_gbps: float) -> str:
+    """Classify unified memory bus into base (<200 GB/s), pro (200-399 GB/s), or max/ultra (>=400 GB/s)."""
+    if bandwidth_gbps < DUAL_ENGINE_BANDWIDTH_FLOOR_GBPS:
+        return "base_shared_bus"
+    if bandwidth_gbps < 400.0:
+        return "pro_dual_channel"
+    return "max_ultra_wide_bus"
+
+
+def evaluate_coexecution_bandwidth_gate(
+    spec: ChipRooflineSpec,
+    working_set_mib: float,
+    *,
+    slc_occupancy_threshold: float = 0.5,
+    dual_engine_bandwidth_floor_gbps: float = DUAL_ENGINE_BANDWIDTH_FLOOR_GBPS,
+) -> dict[str, Any]:
+    """Decide Pure-4D ANE (`CPU_AND_NE`) vs. ETA-Gated `ANE + Metal GPU` vs. M5 GPU Neural Accelerators.
+
+    Codifies the Unified-Memory SLC & DRAM Contention Law measured on M4 (`120 GB/s`, `12 MiB` SLC):
+    when active FP16 feature maps exceed `0.5 * SLC` on a `< 200 GB/s` base memory bus, waking the
+    Metal GPU concurrently thrashes SLC and slows ANE packets by ~41% (`1,367 ms -> 1,925 ms/pkt`),
+    making dedicated Pure-4D 16-Core ANE (`CPU_AND_NE`) strictly faster and ~3x more energy-efficient.
+    """
+    if working_set_mib <= 0:
+        raise ValueError("working_set_mib must be > 0")
+
+    slc_budget_mib = round(spec.estimated_slc_mib * slc_occupancy_threshold, 3)
+    spills_slc = working_set_mib > slc_budget_mib
+    bw_gbps = spec.memory_bandwidth_gbps
+    bw_tier = classify_memory_bandwidth_tier(bw_gbps)
+    is_shared_base_bus = bw_gbps < dual_engine_bandwidth_floor_gbps
+
+    if spec.has_gpu_neural_accelerators:
+        dispatch = "m5_gpu_neural_accelerators"
+        risk = "LOW"
+        slowdown_pct = 0.0
+        rationale = (
+            f"{spec.family} {spec.tier} ({spec.metal_family}) embeds Neural Accelerators inside each GPU core; "
+            "prioritize in-place MLX mx.compile / Metal 4 tensor fusion on GPU before bridging across Core ML ANE."
+        )
+    elif spills_slc and is_shared_base_bus:
+        dispatch = "pure_ane_cpu_and_ne"
+        risk = "HIGH"
+        slowdown_pct = 41.0
+        rationale = (
+            f"Active working set ({working_set_mib:.2f} MiB) exceeds 0.5x SLC budget ({slc_budget_mib:.2f} MiB) "
+            f"on a {bw_gbps:.1f} GB/s base unified memory bus (< {dual_engine_bandwidth_floor_gbps:.0f} GB/s). "
+            "Concurrent Metal GPU execution thrashes SLC and steals ~30%-40% DRAM bandwidth (~41% ANE packet "
+            "slowdown measured on M4). Route 100% of static inference to Pure-4D Core ML ANE (`CPU_AND_NE`)."
+        )
+    else:
+        dispatch = "eta_gated_ane_plus_gpu"
+        risk = "LOW" if not spills_slc else "MODERATE"
+        slowdown_pct = 0.0 if not spills_slc else 12.0
+        if not spills_slc:
+            rationale = (
+                f"Active working set ({working_set_mib:.2f} MiB) fits within 0.5x SLC budget ({slc_budget_mib:.2f} MiB); "
+                "SLC absorbs intra-step activations without main DRAM thrashing. Safe to co-execute 16-Core ANE + MLX GPU "
+                "with an ETA Straggler Guard."
+            )
+        else:
+            rationale = (
+                f"High-bandwidth {spec.family} {spec.tier} bus ({bw_gbps:.1f} GB/s >= {dual_engine_bandwidth_floor_gbps:.0f} GB/s) "
+                f"sustains out-of-SLC ({working_set_mib:.2f} MiB) concurrent 16-Core ANE + MLX GPU execution when paired "
+                "with an ETA Straggler Guard."
+            )
+
+    return {
+        "recommended_dispatch": dispatch,
+        "contention_risk": risk,
+        "spills_slc_half_budget": spills_slc,
+        "working_set_mib": round(working_set_mib, 3),
+        "slc_half_budget_mib": slc_budget_mib,
+        "estimated_slc_mib": spec.estimated_slc_mib,
+        "memory_bandwidth_gbps": bw_gbps,
+        "bandwidth_tier": bw_tier,
+        "dual_engine_bandwidth_floor_gbps": dual_engine_bandwidth_floor_gbps,
+        "estimated_ane_coexec_slowdown_pct": slowdown_pct,
+        "rationale": rationale,
+    }
 
 
 def query_macos_thermal_state() -> dict[str, Any]:
@@ -310,8 +397,9 @@ def compute_slc_micro_batch(
 
 def probe_silicon_roofline(
     working_set_mib_per_sample: float | None = None,
+    micro_batch_size: int | None = None,
 ) -> dict[str, Any]:
-    """Probe Apple Silicon hardware Roofline specs, SLC budget, thermal state, and backend readiness."""
+    """Probe Apple Silicon hardware Roofline specs, SLC budget, thermal state, and co-execution gate."""
     is_darwin = sys.platform == "darwin"
     arch = platform.machine()
     brand = _sysctl_str("machdep.cpu.brand_string") if is_darwin else platform.processor()
@@ -355,13 +443,23 @@ def probe_silicon_roofline(
         and not mlx_metal_ok
     )
 
-    routing_advice = (
-        "M5 (Apple10) detected: prioritize MLX mx.compile and Metal 4 GPU Tensor ops on per-core "
-        "Neural Accelerators before bridging across Core ML ANE."
-        if spec.has_gpu_neural_accelerators
-        else "M1-M4 (Apple7-Apple9) detected: combine MLX mx.compile / fused Metal kernels for "
-        "bandwidth-bound ops with Core ML ANE offload (1x1 Conv2d BC1S) to unlock idle ANE TOPS."
-    )
+    bw_tier = classify_memory_bandwidth_tier(spec.memory_bandwidth_gbps)
+    if spec.has_gpu_neural_accelerators:
+        routing_advice = (
+            "M5 (Apple10) detected: prioritize MLX mx.compile and Metal 4 GPU Tensor ops on per-core "
+            "Neural Accelerators before bridging across Core ML ANE."
+        )
+    elif bw_tier == "base_shared_bus":
+        routing_advice = (
+            f"M1-M4 base shared-bus tier ({spec.memory_bandwidth_gbps:.1f} GB/s, {spec.estimated_slc_mib:.0f} MiB SLC): "
+            "use Pure-4D Core ML 16-Core ANE (`CPU_AND_NE`) alone when active working sets exceed 0.5x SLC "
+            "to avoid ~30%-40% GPU+ANE DRAM contention; enable ETA-gated ANE+MLX co-execution only for SLC-resident shapes."
+        )
+    else:
+        routing_advice = (
+            f"M1-M4 wide-bus tier ({spec.memory_bandwidth_gbps:.1f} GB/s, {spec.estimated_slc_mib:.0f} MiB SLC): "
+            "combine MLX mx.compile / fused Metal kernels with ETA-gated Core ML 16-Core ANE co-execution."
+        )
 
     result: dict[str, Any] = {
         "platform": {
@@ -394,7 +492,10 @@ def probe_silicon_roofline(
         "unified_memory_roofline": {
             "total_memory_gib": round(mem_bytes / (1024**3), 2) if mem_bytes else None,
             "peak_bandwidth_gbps": spec.memory_bandwidth_gbps,
+            "bandwidth_tier": bw_tier,
+            "dual_engine_bandwidth_floor_gbps": DUAL_ENGINE_BANDWIDTH_FLOOR_GBPS,
             "estimated_slc_mib": spec.estimated_slc_mib,
+            "slc_half_budget_mib": round(0.5 * spec.estimated_slc_mib, 3),
             "ridge_point_fp32_flops_per_byte": ridge_point_fp32_flops_per_byte,
             "ridge_point_fp16_flops_per_byte": ridge_point_fp16_flops_per_byte,
         },
@@ -414,9 +515,15 @@ def probe_silicon_roofline(
     }
 
     if working_set_mib_per_sample is not None:
-        result["slc_batch_recommendation"] = compute_slc_micro_batch(
+        slc_rec = compute_slc_micro_batch(
             slc_mib=spec.estimated_slc_mib,
             working_set_mib_per_sample=working_set_mib_per_sample,
+        )
+        result["slc_batch_recommendation"] = slc_rec
+        eff_batch = micro_batch_size if (micro_batch_size is not None and micro_batch_size >= 1) else slc_rec["recommended_batch_size"]
+        result["coexecution_gate"] = evaluate_coexecution_bandwidth_gate(
+            spec=spec,
+            working_set_mib=eff_batch * working_set_mib_per_sample,
         )
 
     return result

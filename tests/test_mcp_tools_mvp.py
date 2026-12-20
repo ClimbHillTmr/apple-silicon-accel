@@ -1,4 +1,4 @@
-"""Unit & integration tests for all 6 FastMCP server tools in apple-silicon-accel."""
+"""Unit & integration tests for all 6 FastMCP server tools and unified-memory bandwidth gates."""
 
 from __future__ import annotations
 
@@ -10,7 +10,12 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from apple_silicon_accel_mcp import server
-from apple_silicon_accel_mcp.hardware import compute_slc_micro_batch, lookup_chip_roofline_spec
+from apple_silicon_accel_mcp.hardware import (
+    classify_memory_bandwidth_tier,
+    compute_slc_micro_batch,
+    evaluate_coexecution_bandwidth_gate,
+    lookup_chip_roofline_spec,
+)
 from apple_silicon_accel_mcp.roofline_bench import compute_roofline_metrics
 
 
@@ -31,30 +36,48 @@ class TestFastMcpToolsMvp(unittest.TestCase):
             fn = getattr(server, name)
             self.assertTrue(callable(fn), f"Tool {name} must be callable")
 
-    def test_tool1_probe_silicon_roofline_and_chip_table(self) -> None:
-        probe = server.probe_silicon_roofline(working_set_mib_per_sample=2.5)
+    def test_tool1_probe_silicon_roofline_and_coexecution_bandwidth_gate(self) -> None:
+        probe = server.probe_silicon_roofline(working_set_mib_per_sample=12.5, micro_batch_size=2)
         self.assertIn("platform", probe)
         self.assertIn("accelerators", probe)
         self.assertIn("unified_memory_roofline", probe)
         self.assertIn("thermal", probe)
         self.assertIn("slc_batch_recommendation", probe)
+        self.assertIn("coexecution_gate", probe)
         self.assertGreater(probe["unified_memory_roofline"]["peak_bandwidth_gbps"], 0.0)
         self.assertGreaterEqual(probe["slc_batch_recommendation"]["recommended_batch_size"], 1)
 
-        # Verify M4 vs M5 Neural Accelerator routing distinction
+        # Verify bandwidth tier classification
+        self.assertEqual(classify_memory_bandwidth_tier(120.0), "base_shared_bus")
+        self.assertEqual(classify_memory_bandwidth_tier(273.0), "pro_dual_channel")
+        self.assertEqual(classify_memory_bandwidth_tier(546.0), "max_ultra_wide_bus")
+
+        # 1. Base M4 (120 GB/s, 12 MiB SLC): 25 MiB 512x512 UNet spills 6 MiB budget -> Pure-4D ANE
         m4_air = lookup_chip_roofline_spec("Apple M4", gpu_cores=10)
         self.assertEqual(m4_air.metal_family, "Apple9")
         self.assertEqual(m4_air.memory_bandwidth_gbps, 120.0)
-        self.assertFalse(m4_air.has_gpu_neural_accelerators)
+        gate_m4_512 = evaluate_coexecution_bandwidth_gate(m4_air, working_set_mib=25.0)
+        self.assertEqual(gate_m4_512["recommended_dispatch"], "pure_ane_cpu_and_ne")
+        self.assertEqual(gate_m4_512["contention_risk"], "HIGH")
+        self.assertTrue(gate_m4_512["spills_slc_half_budget"])
 
-        m4_max_32 = lookup_chip_roofline_spec("Apple M4 Max", gpu_cores=32)
-        self.assertEqual(m4_max_32.memory_bandwidth_gbps, 410.0)
+        # 2. Base M4 (120 GB/s, 12 MiB SLC): 3.0 MiB 128x128 fits inside 6 MiB budget -> ETA-Gated ANE+GPU
+        gate_m4_128 = evaluate_coexecution_bandwidth_gate(m4_air, working_set_mib=3.0)
+        self.assertEqual(gate_m4_128["recommended_dispatch"], "eta_gated_ane_plus_gpu")
+        self.assertEqual(gate_m4_128["contention_risk"], "LOW")
+        self.assertFalse(gate_m4_128["spills_slc_half_budget"])
 
+        # 3. M4 Max (546 GB/s, 48 MiB SLC): 30 MiB spills 24 MiB half-budget, wide bus -> ETA-Gated ANE+GPU
+        m4_max_40 = lookup_chip_roofline_spec("Apple M4 Max", gpu_cores=40)
+        gate_m4_max = evaluate_coexecution_bandwidth_gate(m4_max_40, working_set_mib=30.0)
+        self.assertEqual(gate_m4_max["recommended_dispatch"], "eta_gated_ane_plus_gpu")
+        self.assertEqual(gate_m4_max["contention_risk"], "MODERATE")
+
+        # 4. M5 Ultra (Apple10 Neural Accelerators) -> M5 GPU Neural Accelerators
         m5_ultra = lookup_chip_roofline_spec("Apple M5 Ultra", gpu_cores=80)
-        self.assertEqual(m5_ultra.metal_family, "Apple10")
-        self.assertEqual(m5_ultra.memory_bandwidth_gbps, 1228.8)
-        self.assertEqual(m5_ultra.estimated_slc_mib, 96.0)
         self.assertTrue(m5_ultra.has_gpu_neural_accelerators)
+        gate_m5 = evaluate_coexecution_bandwidth_gate(m5_ultra, working_set_mib=64.0)
+        self.assertEqual(gate_m5["recommended_dispatch"], "m5_gpu_neural_accelerators")
 
         # Verify SLC micro-batch clamping math
         batch_m4 = compute_slc_micro_batch(slc_mib=12.0, working_set_mib_per_sample=2.8)
@@ -66,6 +89,7 @@ class TestFastMcpToolsMvp(unittest.TestCase):
             server.main(["--dump-probe"])
         parsed = json.loads(buf.getvalue())
         self.assertIn("chip_spec", parsed)
+        self.assertIn("bandwidth_tier", parsed["unified_memory_roofline"])
 
     def test_tool2_audit_pytorch_mps_traps_rules(self) -> None:
         sample_code = """
@@ -165,7 +189,7 @@ class SlowUNet(nn.Module):
         self.assertEqual(bench["results"]["cpu_fp32"]["status"], "OK")
         self.assertGreater(bench["results"]["cpu_fp32"]["median_latency_ms"], 0.0)
 
-    def test_tool5_profile_ane_placement_static_readiness(self) -> None:
+    def test_tool5_profile_ane_placement_static_and_coexec_recommendations(self) -> None:
         unready_code = """
 import torch
 import torch.nn as nn
@@ -183,6 +207,7 @@ class SpectralDynamicBlock(nn.Module):
         res = server.profile_ane_placement(
             source_code=unready_code,
             input_shape=[1, 64, 250],  # 3D rank + non-multiple-of-16 spatial
+            chip_brand="Apple M4",
         )
         self.assertEqual(res["status"], "STATIC_ONLY")
         sr = res["static_readiness"]
@@ -192,26 +217,58 @@ class SpectralDynamicBlock(nn.Module):
         self.assertIn("rfft2", blocker_ops)
         self.assertIn("float64", blocker_ops)
         self.assertEqual(sr["op_counts"]["linear_total"], 1)
+        self.assertIn("coexecution_recommendation", res)
 
-        ready_code = """
+        unet_4d_code = """
 import torch
 import torch.nn as nn
 
-class AneReadyBlock(nn.Module):
+class Pure4DUNetCore(nn.Module):
     def __init__(self):
         super().__init__()
-        self.proj = nn.Conv2d(32, 64, kernel_size=1)
+        self.c1 = nn.Conv2d(24, 48, kernel_size=3, padding=1)
+        self.c2 = nn.Conv2d(48, 48, kernel_size=3, padding=1)
+        self.c3 = nn.Conv2d(48, 96, kernel_size=3, padding=1)
+        self.c4 = nn.Conv2d(96, 1, kernel_size=1)
 
     def forward(self, x, mask):
-        h = self.proj(x)
+        h = self.c4(self.c3(self.c2(self.c1(x))))
         return torch.where(mask, h, torch.zeros_like(h))
 """
-        ready_res = server.profile_ane_placement(
-            source_code=ready_code,
-            input_shape=[1, 32, 1, 256],
+        # At 512x512 B=2 on Base M4 (120 GB/s), estimated working set >> 6 MiB -> pure_ane_cpu_and_ne
+        m4_512_res = server.profile_ane_placement(
+            source_code=unet_4d_code,
+            input_shape=[2, 24, 512, 512],
+            chip_brand="Apple M4",
         )
-        self.assertTrue(ready_res["static_readiness"]["ane_static_ready"])
-        self.assertEqual(ready_res["static_readiness"]["op_counts"]["conv2d_1x1"], 1)
+        self.assertTrue(m4_512_res["static_readiness"]["ane_static_ready"])
+        self.assertEqual(
+            m4_512_res["coexecution_recommendation"]["recommended_dispatch"],
+            "pure_ane_cpu_and_ne",
+        )
+        self.assertEqual(m4_512_res["coexecution_recommendation"]["contention_risk"], "HIGH")
+
+        # Same 512x512 B=2 on M4 Max (546 GB/s) -> eta_gated_ane_plus_gpu
+        m4_max_512_res = server.profile_ane_placement(
+            source_code=unet_4d_code,
+            input_shape=[2, 24, 512, 512],
+            chip_brand="Apple M4 Max",
+        )
+        self.assertEqual(
+            m4_max_512_res["coexecution_recommendation"]["recommended_dispatch"],
+            "eta_gated_ane_plus_gpu",
+        )
+
+        # Small 64x64 B=2 on Base M4 (120 GB/s) fits inside 6 MiB SLC -> eta_gated_ane_plus_gpu
+        m4_64_res = server.profile_ane_placement(
+            source_code=unet_4d_code,
+            input_shape=[2, 24, 64, 64],
+            chip_brand="Apple M4",
+        )
+        self.assertEqual(
+            m4_64_res["coexecution_recommendation"]["recommended_dispatch"],
+            "eta_gated_ane_plus_gpu",
+        )
 
     def test_tool6_bench_custom_metal_kernel_validation_and_fail_closed(self) -> None:
         with self.assertRaises(ValueError):

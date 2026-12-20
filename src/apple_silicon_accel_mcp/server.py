@@ -58,13 +58,18 @@ mcp = FastMCP(
 @mcp.tool()
 def probe_silicon_roofline(
     working_set_mib_per_sample: float | None = None,
+    micro_batch_size: int | None = None,
 ) -> dict[str, Any]:
-    """Probe Mac chip generation (M1-M5), CPU/GPU/ANE cores, unified memory bandwidth, SLC cache, thermal throttle state, and Seatbelt sandbox GPU visibility.
+    """Probe Mac chip generation (M1-M5), CPU/GPU/ANE cores, unified memory bandwidth, SLC cache, thermal state, and ANE vs. GPU+ANE co-execution bandwidth gate.
 
     Args:
-        working_set_mib_per_sample: Optional per-sample activation working set in MiB to compute an SLC-safe micro-batch recommendation.
+        working_set_mib_per_sample: Optional per-sample activation working set in MiB to compute an SLC-safe micro-batch recommendation and co-execution contention gate.
+        micro_batch_size: Optional explicit packet batch size B to evaluate against 0.5x SLC and the 200 GB/s dual-engine memory bandwidth floor.
     """
-    return _probe_silicon_roofline(working_set_mib_per_sample=working_set_mib_per_sample)
+    return _probe_silicon_roofline(
+        working_set_mib_per_sample=working_set_mib_per_sample,
+        micro_batch_size=micro_batch_size,
+    )
 
 
 @mcp.tool()
@@ -157,8 +162,10 @@ def profile_ane_placement(
     input_shape: list[int] | None = None,
     input_shapes: list[list[int]] | None = None,
     compute_units: str = "ALL",
+    working_set_mib: float | None = None,
+    chip_brand: str | None = None,
 ) -> dict[str, Any]:
-    """Audit PyTorch modules for Core ML Apple Neural Engine (ANE) static readiness, MIL op histogram, FP16 parity, and live MLComputePlan operator residency across ANE, GPU, and CPU."""
+    """Audit PyTorch modules for Core ML Apple Neural Engine (ANE) static readiness, MIL op histogram, FP16 parity, live MLComputePlan residency, and SLC/DRAM bandwidth-gated co-execution strategy."""
     return _profile_ane_placement(
         script_path=script_path,
         entrypoint=entrypoint,
@@ -166,6 +173,8 @@ def profile_ane_placement(
         input_shape=input_shape,
         input_shapes=input_shapes,
         compute_units=compute_units,
+        working_set_mib=working_set_mib,
+        chip_brand=chip_brand,
     )
 
 

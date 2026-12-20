@@ -1,11 +1,18 @@
-"""Core ML Apple Neural Engine (ANE) static readiness audit & live MLComputePlan inspector."""
+"""Core ML Apple Neural Engine (ANE) static readiness audit, bandwidth contention gate & live MLComputePlan inspector."""
 
 from __future__ import annotations
 
 import ast
+import math
 import tempfile
 from pathlib import Path
 from typing import Any
+
+from .hardware import (
+    _sysctl_str,
+    evaluate_coexecution_bandwidth_gate,
+    lookup_chip_roofline_spec,
+)
 
 _ANE_BLOCKER_OPS: dict[str, str] = {
     "nonzero": "Data-dependent output shape forces Core ML execution onto CPU.",
@@ -29,6 +36,7 @@ def analyze_ane_static_readiness(
     conv1x1_count = 0
     linear_count = 0
     groupnorm_count = 0
+    max_conv_channels = 0
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -41,6 +49,11 @@ def analyze_ane_static_readiness(
             )
             if fname == "Conv2d":
                 conv2d_count += 1
+                for idx_arg in (0, 1):
+                    if len(node.args) > idx_arg and isinstance(node.args[idx_arg], ast.Constant):
+                        val = node.args[idx_arg].value
+                        if isinstance(val, int) and val > max_conv_channels:
+                            max_conv_channels = val
                 is_1x1 = False
                 if len(node.args) >= 3 and isinstance(node.args[2], ast.Constant):
                     if node.args[2].value == 1:
@@ -133,11 +146,59 @@ def analyze_ane_static_readiness(
             "conv2d_1x1": conv1x1_count,
             "linear_total": linear_count,
             "groupnorm_total": groupnorm_count,
+            "max_conv_channels": max_conv_channels,
         },
         "shape_diagnostics": shape_diagnostics,
         "blockers": blockers,
         "advisories": advisories,
     }
+
+
+def estimate_fp16_working_set_mib(
+    input_shapes: list[list[int]],
+    op_counts: dict[str, int],
+) -> float:
+    """Estimate peak active FP16 working-set footprint in MiB from tensor shapes and conv width.
+
+    Accounts for ping-pong intermediate activations (and UNet full-resolution skip buffers when
+    multiple convolutions are present) at 2 bytes per FP16 element.
+    """
+    primary = input_shapes[0] if input_shapes else [1, 32, 1, 256]
+    batch = max(1, int(primary[0])) if len(primary) >= 1 else 1
+    in_c = max(1, int(primary[1])) if len(primary) >= 2 else 32
+    spatial = math.prod(max(1, int(d)) for d in primary[2:]) if len(primary) > 2 else 256
+
+    conv_total = int(op_counts.get("conv2d_total", 0))
+    max_conv_c = int(op_counts.get("max_conv_channels", 0))
+    if conv_total >= 4:
+        active_c = max(in_c, min(max_conv_c, 64) if max_conv_c > 0 else 48)
+        live_buffers = 2.0
+    else:
+        active_c = max(in_c, max_conv_c, 32)
+        live_buffers = 2.0
+
+    est_bytes = batch * active_c * spatial * 2.0 * live_buffers
+    raw_input_bytes = sum(math.prod(max(1, int(d)) for d in s) * 2.0 for s in input_shapes)
+    return max(0.01, round(max(est_bytes, raw_input_bytes * 2.0) / (1024.0 * 1024.0), 3))
+
+
+def _build_coexecution_recommendation(
+    resolved_shapes: list[list[int]],
+    static_audit: dict[str, Any],
+    working_set_mib: float | None,
+    chip_brand: str | None,
+) -> dict[str, Any]:
+    detected_brand = chip_brand or _sysctl_str("machdep.cpu.brand_string") or "Apple M4"
+    spec = lookup_chip_roofline_spec(detected_brand)
+    eff_ws_mib = (
+        working_set_mib
+        if (working_set_mib is not None and working_set_mib > 0)
+        else estimate_fp16_working_set_mib(resolved_shapes, static_audit.get("op_counts", {}))
+    )
+    gate = evaluate_coexecution_bandwidth_gate(spec=spec, working_set_mib=eff_ws_mib)
+    gate["working_set_source"] = "explicit" if (working_set_mib is not None and working_set_mib > 0) else "estimated_from_shape"
+    gate["target_chip"] = f"Apple {spec.family} {spec.tier}"
+    return gate
 
 
 def _export_pytorch_for_coreml(torch: Any, model_cpu: Any, sample_inputs: tuple[Any, ...]) -> Any:
@@ -159,13 +220,15 @@ def profile_ane_placement(
     input_shape: list[int] | None = None,
     input_shapes: list[list[int]] | None = None,
     compute_units: str = "ALL",
+    working_set_mib: float | None = None,
+    chip_brand: str | None = None,
 ) -> dict[str, Any]:
-    """Audit Core ML Apple Neural Engine (ANE) operator placement for a PyTorch module.
+    """Audit Core ML Apple Neural Engine (ANE) operator placement and bandwidth-gated co-execution strategy.
 
-    Always runs a deterministic static ANE readiness audit first. When `script_path`,
-    `entrypoint`, `torch`, and `coremltools` are available, exports a temporary FP16
-    `.mlpackage` (`macOS14` target), extracts the MIL op histogram, checks FP16 numerical
-    parity against CPU `float32`, and inspects `MLComputePlan` residency across `ANE`, `GPU`, and `CPU`.
+    Always runs a deterministic static ANE readiness audit and Unified-Memory SLC/DRAM contention
+    gate first. When `script_path`, `entrypoint`, `torch`, and `coremltools` are available, exports
+    a temporary FP16 `.mlpackage` (`macOS14` target), extracts the MIL op histogram, checks FP16
+    numerical parity against CPU `float32`, and inspects `MLComputePlan` residency across `ANE`, `GPU`, and `CPU`.
     """
     resolved_shapes = input_shapes or ([input_shape] if input_shape else [[1, 32, 1, 256]])
     primary_shape = resolved_shapes[0]
@@ -180,12 +243,19 @@ def profile_ane_placement(
         raise ValueError("Provide either script_path or source_code.")
 
     static_audit = analyze_ane_static_readiness(source_code=source_code, input_shape=primary_shape)
+    coexec_rec = _build_coexecution_recommendation(
+        resolved_shapes=resolved_shapes,
+        static_audit=static_audit,
+        working_set_mib=working_set_mib,
+        chip_brand=chip_brand,
+    )
 
     if not script_path or not entrypoint:
         return {
             "status": "STATIC_ONLY",
             "reason": "Provide both `script_path` and `entrypoint` to run live coremltools MLComputePlan export.",
             "static_readiness": static_audit,
+            "coexecution_recommendation": coexec_rec,
         }
 
     try:
@@ -201,6 +271,7 @@ def profile_ane_placement(
                 "static readiness analysis without fabricating ANE placement ratios."
             ),
             "static_readiness": static_audit,
+            "coexecution_recommendation": coexec_rec,
         }
 
     from .parity_gate import _load_callable_from_script
@@ -213,6 +284,7 @@ def profile_ane_placement(
             "fail_closed": True,
             "reason": f"Entrypoint '{entrypoint}' must return a torch.nn.Module for Core ML export.",
             "static_readiness": static_audit,
+            "coexecution_recommendation": coexec_rec,
         }
 
     torch.manual_seed(42)
@@ -343,4 +415,5 @@ def profile_ane_placement(
                 else None
             ),
             "static_readiness": static_audit,
+            "coexecution_recommendation": coexec_rec,
         }
