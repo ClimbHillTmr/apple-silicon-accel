@@ -25,11 +25,11 @@ Never optimize blind. Before changing tensor layouts, dtypes, or backends, lock 
 2. Define a parity check (`verify_numerical_parity`) comparing candidate outputs against CPU `float32` on RMSE, max absolute error, and domain invariants (such as boundary conditions, conservation laws, or zero anchor error).
 3. Reject any optimization whose parity error exceeds tolerance (`RMSE < 1e-3` for `fp32` paths, or calibrated mixed-precision tolerance for `fp16` / `bf16`).
 
-### 2. Eliminate PyTorch MPS Traps (Zero-Rewrite Wins)
+### 2. Eliminate PyTorch MPS Traps (Static AST + One-Line `guard_mps_runtime` Hook)
 
-Run `audit_pytorch_mps_traps` on target Python files (or inspect manually using `references/pytorch-mps-traps.md`) and fix these four bottlenecks first:
+Run `audit_pytorch_mps_traps` (optionally passing `runtime_entrypoint` and `runtime_input_shapes` for multi-file repos) or wrap any third-party `nn.Module` in `with guard_mps_runtime(model):` (`references/pytorch-mps-traps.md`) to catch and fix these four bottlenecks first:
 
-1. **Non-contiguous sliced weights in `F.conv2d` / `F.linear`**: PyTorch MPS conv dispatch can misread outer channel strides on narrow-sliced parameter views such as `weight[:, 1:]`, causing silent `O(1)` numerical corruption. Always materialize `.contiguous()` on sliced weight views (or split input stems cleanly) and replace manual channel slices with `.chunk(2, dim=1)`.
+1. **Non-contiguous sliced weights in `F.conv2d` / `F.linear`**: PyTorch MPS conv dispatch can misread outer channel strides on narrow-sliced parameter views such as `weight[:, 1:]`, causing silent `O(1)` numerical corruption. Always materialize `.contiguous()` on sliced weight views (or use `guard_mps_runtime(model, auto_fix_contiguous=True)` to hot-heal third-party libraries on the fly) and replace manual channel slices with `.chunk(2, dim=1)`.
 2. **`GroupNorm` + `channels_last` layout thrashing**: Unlike CUDA cuDNN NHWC kernels, MPS `GroupNorm` frequently expects contiguous NCHW and inserts dozens of hidden layout copies per forward pass when `memory_format=torch.channels_last` is forced. Keep `GroupNorm`-heavy UNets in contiguous `NCHW` on MPS unless micro-benchmarked faster.
 3. **`torch.autocast("mps", dtype=torch.bfloat16)` cast ping-pong**: Eager `autocast` inserts per-op `fp32 <-> bf16` casts around normalization and elementwise layers. On small and medium spatial models, run pure `fp32` or explicit `fp16` shadow weights with `fp32` state accumulation instead of eager `autocast`.
 4. **Host-device sync stalls and SLC batch sizing**: Remove `.item()`, `.cpu()`, and `bool(tensor)` inside inner sampling or training loops. Size inference micro-batches so active feature maps fit inside the chip's System Level Cache (`B = clamp(floor(0.5 * SLC_bytes / working_set_bytes_per_draw), 1, max_batch)`), preventing spill to main LPDDR DRAM.

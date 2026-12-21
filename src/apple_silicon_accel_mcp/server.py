@@ -78,11 +78,13 @@ def audit_pytorch_mps_traps(
     source_code: str | None = None,
     working_set_mib_per_sample: float | None = None,
     estimated_slc_mib: float = 12.0,
+    runtime_entrypoint: str | None = None,
+    runtime_input_shapes: list[list[int]] | None = None,
 ) -> dict[str, Any]:
-    """Scan Python files, directories, or inline source code for PyTorch MPS, Metal, and ANE traps.
+    """Scan Python files/directories (static AST) and optional live `forward()` execution (`guard_mps_runtime`) for PyTorch MPS, Metal, and ANE traps.
 
     Detects non-contiguous sliced weights in F.conv2d/F.linear (MPS001), GroupNorm + channels_last
-    thrashing (MPS002), eager MPS bfloat16 autocast ping-pong (MPS003), inner-loop `.item()`/`.cpu()`
+    thrashing (MPS002), eager MPS bfloat16 autocast ping-pong (MPS003), inner-loop/forward `.item()`/`.cpu()`
     sync stalls (MPS004), float64 incompatibility (MPS005), non-32-aligned SIMD channels (SIMD001),
     and Spatial Linear -> 1x1 Conv2d ANE rewrite candidates (ANE001).
     """
@@ -91,6 +93,8 @@ def audit_pytorch_mps_traps(
         source_code=source_code,
         working_set_mib_per_sample=working_set_mib_per_sample,
         estimated_slc_mib=estimated_slc_mib,
+        runtime_entrypoint=runtime_entrypoint,
+        runtime_input_shapes=runtime_input_shapes,
     )
 
 

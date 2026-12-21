@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -118,11 +119,9 @@ def check_weight_stride_geometry(
 def inspect_array_or_tensor_strides(weight: Any) -> dict[str, Any]:
     """Inspect a NumPy ndarray or PyTorch Tensor for the MPS sliced-weight stride trap."""
     if hasattr(weight, "stride") and callable(weight.stride) and hasattr(weight, "shape"):
-        # PyTorch Tensor: .stride() already returns element strides
         shape = tuple(int(d) for d in weight.shape)
         item_strides = tuple(int(s) for s in weight.stride())
     elif hasattr(weight, "strides") and hasattr(weight, "itemsize") and hasattr(weight, "shape"):
-        # NumPy ndarray: .strides is in bytes
         shape = tuple(int(d) for d in weight.shape)
         itemsize = int(weight.itemsize)
         item_strides = tuple(int(b // itemsize) for b in weight.strides)
@@ -152,7 +151,6 @@ def _is_non_contiguous_slice_or_view(node: ast.AST) -> bool:
         return False
 
     if isinstance(node, ast.Subscript):
-        # Check if slice contains a Slice (`:`) or Tuple of indices/slices (e.g., w[:, 1:])
         slc = node.slice
         if isinstance(slc, ast.Slice):
             return True
@@ -163,7 +161,6 @@ def _is_non_contiguous_slice_or_view(node: ast.AST) -> bool:
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
         if node.func.attr in _VIEW_PRODUCING_METHODS:
             return True
-        # Propagate through dtype/device `.to(...)` on an un-materialized slice: `w[:, 1:].to(...)`
         if node.func.attr in {"to", "half", "float", "bfloat16"}:
             return _is_non_contiguous_slice_or_view(node.func.value)
 
@@ -310,7 +307,6 @@ class _PyTorchTrapVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         fname = _call_func_name(node)
 
-        # 1. MPS001: Non-contiguous sliced weight passed to F.conv* / F.linear
         if fname in _CONV_LINEAR_FUNCS:
             weight_arg: ast.AST | None = None
             if len(node.args) >= 2:
@@ -352,7 +348,6 @@ class _PyTorchTrapVisitor(ast.NodeVisitor):
                         ),
                     )
 
-        # 2. Track GroupNorm, Conv2d, Linear, and SIMD 32-channel alignment
         if fname in {"GroupNorm", "group_norm"}:
             self._has_group_norm.append(node.lineno)
 
@@ -364,7 +359,6 @@ class _PyTorchTrapVisitor(ast.NodeVisitor):
             self._class_linear_nodes.append(node)
             self._check_simd_alignment(node, op_name="Linear", arg_indices=(0, 1))
 
-        # 3. MPS003: torch.autocast("mps", dtype=torch.bfloat16)
         if fname == "autocast":
             is_mps = False
             is_bf16 = False
@@ -398,7 +392,6 @@ class _PyTorchTrapVisitor(ast.NodeVisitor):
                     ),
                 )
 
-        # 4. MPS004: Host-device synchronization inside loops
         if self._loop_depth > 0 and isinstance(node.func, ast.Attribute):
             if node.func.attr in _SYNC_METHODS:
                 self._add(
@@ -430,7 +423,6 @@ class _PyTorchTrapVisitor(ast.NodeVisitor):
                 arg = node.args[idx]
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, int):
                     val = arg.value
-                    # Skip small input/output image stems (1..16 channels); flag hidden feature widths > 16
                     if val > 16 and (val % 32 != 0):
                         unaligned.append(val)
         if unaligned:
@@ -483,13 +475,75 @@ def _audit_single_source(source_code: str, file_label: str) -> list[AuditFinding
     return visitor.findings
 
 
+def _run_optional_runtime_audit(
+    target_path: str,
+    entrypoint: str,
+    input_shapes: list[list[int]],
+) -> dict[str, Any]:
+    """Execute one forward pass under `guard_mps_runtime` to catch cross-file dynamic traps."""
+    try:
+        import torch  # type: ignore[import-not-found]
+    except Exception as exc:
+        return {
+            "status": "BLOCKED",
+            "reason": f"PyTorch unavailable for live runtime hook execution ({exc}).",
+            "total_findings": 0,
+        }
+
+    from .parity_gate import _load_callable_from_script
+    from .runtime_guard import guard_mps_runtime
+
+    p = Path(target_path).expanduser().resolve()
+    if not p.is_file():
+        return {
+            "status": "BLOCKED",
+            "reason": f"`runtime_entrypoint` requires a `.py` file target_path, got: {p}",
+            "total_findings": 0,
+        }
+
+    fn_or_cls = _load_callable_from_script(str(p), entrypoint)
+    if isinstance(fn_or_cls, type):
+        target_obj = fn_or_cls()
+    elif (
+        callable(fn_or_cls)
+        and not isinstance(fn_or_cls, torch.nn.Module)
+        and len(inspect.signature(fn_or_cls).parameters) == 0
+    ):
+        target_obj = fn_or_cls()
+    else:
+        target_obj = fn_or_cls
+
+    mod = target_obj if isinstance(target_obj, torch.nn.Module) else None
+    if mod is not None:
+        mod = mod.eval()
+
+    torch.manual_seed(42)
+    inputs = tuple(torch.randn(*s, dtype=torch.float32) for s in input_shapes)
+    with torch.no_grad():
+        with guard_mps_runtime(
+            mod,
+            fail_closed=False,
+            only_inside_module_forward=(mod is not None),
+        ) as guard:
+            _ = target_obj(*inputs)
+    return guard.summary()
+
+
 def audit_pytorch_mps_traps(
     target_path: str | None = None,
     source_code: str | None = None,
     working_set_mib_per_sample: float | None = None,
     estimated_slc_mib: float = 12.0,
+    runtime_entrypoint: str | None = None,
+    runtime_input_shapes: list[list[int]] | None = None,
 ) -> dict[str, Any]:
-    """Audit Python source or file/directory for PyTorch MPS, Metal, and Core ML ANE traps."""
+    """Audit Python source or file/directory for PyTorch MPS, Metal, and Core ML ANE traps.
+
+    When `target_path` (a `.py` script) and `runtime_entrypoint` are both provided, executes a
+    live forward pass inside `guard_mps_runtime(..., fail_closed=False)` in addition to static
+    AST analysis, catching cross-file or third-party dynamic weight-stride (`MPS001`), layout
+    (`MPS002`), implicit sync (`MPS004`), and `float64` (`MPS005`) traps.
+    """
     if not target_path and source_code is None:
         raise ValueError("Provide either target_path (file or directory) or source_code.")
 
@@ -556,5 +610,17 @@ def audit_pytorch_mps_traps(
             slc_mib=estimated_slc_mib,
             working_set_mib_per_sample=working_set_mib_per_sample,
         )
+
+    if runtime_entrypoint is not None and target_path is not None:
+        result["runtime_guard"] = _run_optional_runtime_audit(
+            target_path=target_path,
+            entrypoint=runtime_entrypoint,
+            input_shapes=runtime_input_shapes or [[2, 4, 32, 32]],
+        )
+        rt = result["runtime_guard"]
+        if rt.get("status") == "FAIL":
+            result["status"] = "FAIL"
+        elif result["status"] == "CLEAN" and rt.get("total_findings", 0) > 0:
+            result["status"] = "PASS_WITH_WARNINGS"
 
     return result

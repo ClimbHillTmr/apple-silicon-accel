@@ -227,11 +227,21 @@ print(json.dumps({
         if proc.returncode == 0 and proc.stdout.strip():
             return json.loads(proc.stdout.strip().splitlines()[-1])
         stderr = (proc.stderr or "").strip()
+        is_hw_blocked = (
+            "No Metal device available" in stderr
+            or "IOAccelerator" in stderr
+            or "Unable to load Metal" in stderr
+            or proc.returncode in (-6, 134)
+        )
         return {
-            "status": "FAIL",
+            "status": "BLOCKED" if is_hw_blocked else "FAIL",
             "passed": False,
             "fail_closed": True,
-            "reason": f"Metal kernel worker failed (exit {proc.returncode}): {stderr[:400]}",
+            "reason": (
+                f"Metal IOAccelerator unavailable in current process/sandbox (exit {proc.returncode}): {stderr[:320]}"
+                if is_hw_blocked
+                else f"Metal kernel worker failed (exit {proc.returncode}): {stderr[:400]}"
+            ),
         }
     except subprocess.TimeoutExpired:
         return {
