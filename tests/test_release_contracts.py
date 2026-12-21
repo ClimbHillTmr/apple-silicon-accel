@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -15,10 +16,16 @@ ROOT = Path(__file__).resolve().parents[1]
 class TestReleaseContracts(unittest.TestCase):
     """Ensure release metadata, SKILL.md budget, PEP 561 typing, CHANGELOG, CI, and PyPI OIDC workflow stay synchronized."""
 
-    def test_pyproject_package_version_and_pep561_marker(self) -> None:
+    def test_pyproject_package_version_spdx_license_and_pep561_marker(self) -> None:
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         pkg_version = pyproject["project"]["version"]
         self.assertEqual(pkg_version, apple_silicon_accel_mcp.__version__)
+        # PEP 639 SPDX license expression (no legacy TOML table or deprecated classifier)
+        self.assertEqual(pyproject["project"]["license"], "MIT")
+        self.assertIn("LICENSE", pyproject["project"].get("license-files", []))
+        for clf in pyproject["project"].get("classifiers", []):
+            self.assertFalse(clf.startswith("License ::"), f"Deprecated PEP 639 license classifier: {clf}")
+
         self.assertTrue(
             (ROOT / "src" / "apple_silicon_accel_mcp" / "py.typed").is_file(),
             "Missing PEP 561 py.typed marker",
@@ -43,6 +50,25 @@ class TestReleaseContracts(unittest.TestCase):
             "m4-vs-m5-roofline.md",
         ):
             self.assertTrue((skill_dir / "references" / ref_name).is_file(), f"Missing {ref_name}")
+
+    def test_workflow_guardrails_against_retired_runners_and_uv_exit_code_2_traps(self) -> None:
+        for rel_file in (".github/workflows/ci.yml", ".github/workflows/release.yml"):
+            text = (ROOT / rel_file).read_text(encoding="utf-8")
+            # 1. Retired GitHub macOS 14 runner (retired 2026-11-02)
+            self.assertNotIn("macos-14", text, f"{rel_file} still references retired macos-14 runner")
+            # 2. PEP 668 EXTERNALLY-MANAGED exit-code-2 failure on uv-managed Python
+            self.assertNotIn("--system", text, f"{rel_file} must not pass --system to uv pip install")
+            # 3. Bare `uv venv` without `--clear` collides with pre-existing .venv (exit code 2)
+            bare_uv_venv = re.findall(r"^\s*uv\s+venv(?!\s+--clear)\b", text, flags=re.MULTILINE)
+            self.assertEqual(bare_uv_venv, [], f"{rel_file} contains bare `uv venv` without `--clear`")
+            # 4. Deprecated Node 20 action majors
+            for old_action in (
+                "actions/checkout@v4",
+                "astral-sh/setup-uv@v5",
+                "actions/upload-artifact@v4",
+                "actions/download-artifact@v4",
+            ):
+                self.assertNotIn(old_action, text, f"{rel_file} still uses Node 20 action {old_action}")
 
     def test_citation_cff_ci_and_oidc_release_workflows_valid(self) -> None:
         cff_path = ROOT / "CITATION.cff"
@@ -78,6 +104,8 @@ class TestReleaseContracts(unittest.TestCase):
             "package-build",
         ):
             self.assertIn(job_key, ci["jobs"])
+        self.assertIn("macos-15", ci["jobs"]["test-matrix"]["strategy"]["matrix"]["os"])
+        self.assertEqual(ci["jobs"]["apple-silicon-backends"]["runs-on"], "macos-15")
 
         rel = yaml.safe_load(rel_path.read_text(encoding="utf-8"))
         # Note: PyYAML 1.1 loads bare `on:` key as boolean True
@@ -86,6 +114,7 @@ class TestReleaseContracts(unittest.TestCase):
         self.assertIn("v*", triggers["push"]["tags"])
         self.assertIn("release", triggers)
         self.assertIn("published", triggers["release"]["types"])
+        self.assertIn("workflow_dispatch", triggers)
 
         rel_jobs = rel["jobs"]
         self.assertIn("build-and-verify", rel_jobs)

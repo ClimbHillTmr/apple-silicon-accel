@@ -85,7 +85,7 @@ with guard_mps_runtime(model, auto_fix_contiguous=True) as guard:
 ```text
 apple-silicon-accel/
 ├── .github/workflows/
-│   ├── ci.yml                             # Linux + Apple Silicon (macos-14, Py 3.10-3.13) CI matrix
+│   ├── ci.yml                             # Linux + Apple Silicon (macos-15, Py 3.10-3.13) CI matrix
 │   └── release.yml                        # OIDC Trusted Publishing (PyPI + PEP 740 attestations + GitHub Release)
 ├── CHANGELOG.md                           # Keep-a-Changelog release notes
 ├── CITATION.cff                           # CFF 1.2.0 GitHub & Zenodo citation metadata

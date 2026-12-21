@@ -21,22 +21,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
 
       - name: Install lint & YAML dependencies
-        run: uv pip install --system ruff pyyaml
+        run: |
+          uv venv --clear
+          uv pip install ruff pyyaml
 
       - name: Run Ruff linter
-        run: ruff check src tests
+        run: uv run ruff check src tests
 
       - name: Validate SKILL.md, references, and CITATION.cff contracts
         run: |
-          python3 - << 'EOF'
+          uv run python - << 'EOF'
           from pathlib import Path
           import tomllib
           import yaml
@@ -83,20 +87,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14]
+        os: [ubuntu-latest, macos-15]
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Install package and test dependencies
         run: |
-          uv venv
+          uv venv --clear
           uv pip install -e ".[dev]"
 
       - name: Run pytest regression suite
@@ -109,19 +115,21 @@ jobs:
 
   apple-silicon-backends:
     name: Apple Silicon PyTorch + Core ML Integration (macOS arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
 
       - name: Install PyTorch and Core ML stack
         run: |
-          uv venv
+          uv venv --clear
           uv pip install -e ".[torch,coreml,dev]"
 
       - name: Run full integration & fail-closed parity tests
@@ -133,15 +141,19 @@ jobs:
     needs: [lint-and-contracts, test-matrix]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
 
       - name: Build sdist and wheel
         run: |
+          rm -rf dist
           uv build
-          uv pip install --system twine
-          twine check dist/*
+          uv venv --clear
+          uv pip install twine
+          uv run twine check --strict dist/*

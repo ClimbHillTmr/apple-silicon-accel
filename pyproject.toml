@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "apple-silicon-accel"
 version = "0.1.0"
 description = "Agent Skill + User-Space FastMCP Server for Roofline-Guided PyTorch MPS, MLX, Metal Shader, and 16-Core ANE Acceleration on Apple Silicon (M1-M5) with Fail-Closed Numerical Parity."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
   { name = "Guo Qi" }
@@ -31,7 +32,6 @@ classifiers = [
   "Environment :: MacOS X",
   "Intended Audience :: Developers",
   "Intended Audience :: Science/Research",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: MacOS :: MacOS X",
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
