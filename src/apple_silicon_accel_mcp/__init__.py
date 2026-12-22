@@ -5,7 +5,13 @@ from __future__ import annotations
 __version__ = "0.1.0"
 
 from .ane_inspector import profile_ane_placement
-from .ast_auditor import audit_pytorch_mps_traps, check_weight_stride_geometry
+from .ast_auditor import (
+    MPS_RULE_CATALOG,
+    MpsRuleSpec,
+    _parse_torch_version,
+    audit_pytorch_mps_traps,
+    check_weight_stride_geometry,
+)
 from .hardware import (
     compute_slc_micro_batch,
     evaluate_coexecution_bandwidth_gate,
@@ -22,10 +28,13 @@ from .runtime_guard import (
 )
 
 __all__ = [
+    "MPS_RULE_CATALOG",
+    "MpsRuleSpec",
     "MpsRuntimeGuard",
     "MpsRuntimeTrapError",
     "RuntimeTrapFinding",
     "__version__",
+    "_parse_torch_version",
     "audit_pytorch_mps_traps",
     "bench_custom_metal_kernel",
     "benchmark_roofline",

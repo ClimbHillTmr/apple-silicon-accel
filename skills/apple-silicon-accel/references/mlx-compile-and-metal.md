@@ -46,3 +46,9 @@ _FUSED_SCALE_SHIFT_SILU = mx.fast.metal_kernel(
 ```
 
 Always validate any custom kernel with `bench_custom_metal_kernel` against a pure reference implementation at `fp32` and `fp16` before shipping.
+
+## 4. MLX `0.33.0` (`2026-12-17`) Compatibility & Quantized Matmul Notes
+
+- **INT8 Quantized Matmul (`MLX_ENABLE_INT8_QMM=1`)**: Export `MLX_ENABLE_INT8_QMM=1` in user-space environments to activate accelerated INT8 quantized matrix multiplication paths in MLX `0.33.0+`.
+- **Prebuilt Wheel Requirements**: Official PyPI binary wheels for `mlx >= 0.33.0` require **`macOS 15+` and `Python 3.11+`**. Environments running `Python 3.10` or `macOS 14` must pin `mlx <= 0.32.5` (or build from source).
+- **Slice-Separated Advanced Indexing (`mx.array.__setitem__`, Issue `#5203`)**: When advanced array/integer indices are separated by `:` slices (e.g., `buf[idx_batch, :, idx_token] = rhs`), MLX `0.33.0+` places the advanced-indexed dimensions **first** in the required RHS shape (matching NumPy's advanced-dim-first rule) rather than keeping slice axes in-place. Transpose `rhs` to advanced-dim-first order (or prefer functional scatter/concat updates inside `mx.compile`) to avoid `ValueError: [broadcast_shapes]`.

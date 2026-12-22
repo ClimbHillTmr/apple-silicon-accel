@@ -12,7 +12,7 @@ The 16-core Apple Neural Engine is a fixed-function FP16/INT8 convolution and ma
 ## 2. Rewriting PyTorch Subgraphs for ANE Residency
 
 1. Replace `nn.Linear(in_dim, out_dim)` on spatial tokens with `nn.Conv2d(in_dim, out_dim, kernel_size=1)` or pre-fold step-invariant FiLM projections on the host.
-2. Export via `torch.jit.trace` (PyTorch <=2.7) or `torch.export.export(...).run_decompositions({})` (PyTorch >=2.8) with `minimum_deployment_target=ct.target.macOS14`, `compute_precision=ct.precision.FLOAT16`, and `compute_units=ct.ComputeUnit.CPU_AND_NE` (targeting ANE explicitly so Metal GPU remains free).
+2. Export via `torch.export.export(...).run_decompositions({})` (primary across PyTorch `2.7`–`2.16+`; PyTorch `2.16` removed the legacy `torch.jit.trace` / `torch.jit.script` frontends — use `torch.export` for ahead-of-time Core ML export and `torch.compile` for JIT execution) with `minimum_deployment_target=ct.target.macOS14`, `compute_precision=ct.precision.FLOAT16`, and `compute_units=ct.ComputeUnit.CPU_AND_NE` (targeting ANE explicitly so Metal GPU remains free).
 3. Verify `0` `linear` ops and `0` 5D reshapes in the MIL op histogram via `profile_ane_placement`.
 
 ## 3. Heterogeneous GPU + ANE Co-Execution & Straggler ETA Gating

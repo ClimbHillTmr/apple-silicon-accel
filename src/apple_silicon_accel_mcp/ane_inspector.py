@@ -202,15 +202,26 @@ def _build_coexecution_recommendation(
 
 
 def _export_pytorch_for_coreml(torch: Any, model_cpu: Any, sample_inputs: tuple[Any, ...]) -> Any:
-    """Export PyTorch model via `torch.jit.trace` (PyTorch <=2.7) or `torch.export` (PyTorch >=2.8)."""
-    if hasattr(torch.jit, "trace") and callable(getattr(torch.jit, "trace", None)):
-        return torch.jit.trace(model_cpu, sample_inputs)
-    if hasattr(torch, "export") and hasattr(torch.export, "export"):
-        exported = torch.export.export(model_cpu, sample_inputs)
-        if hasattr(exported, "run_decompositions"):
-            exported = exported.run_decompositions({})
-        return exported
-    raise RuntimeError(f"PyTorch {torch.__version__} exposes neither torch.jit.trace nor torch.export.export")
+    """Export PyTorch model via `torch.export` (primary across PyTorch 2.7-2.16+; legacy `torch.jit` removed in 2.16)."""
+    export_mod = getattr(torch, "export", None)
+    export_fn = getattr(export_mod, "export", None) if export_mod is not None else None
+    if callable(export_fn):
+        try:
+            exported = export_fn(model_cpu, sample_inputs)
+            if hasattr(exported, "run_decompositions"):
+                exported = exported.run_decompositions({})
+            return exported
+        except Exception:
+            jit_mod = getattr(torch, "jit", None)
+            trace_fn = getattr(jit_mod, "trace", None) if jit_mod is not None else None
+            if callable(trace_fn):
+                return trace_fn(model_cpu, sample_inputs)
+            raise
+    jit_mod = getattr(torch, "jit", None)
+    trace_fn = getattr(jit_mod, "trace", None) if jit_mod is not None else None
+    if callable(trace_fn):
+        return trace_fn(model_cpu, sample_inputs)
+    raise RuntimeError(f"PyTorch {torch.__version__} exposes no supported AOT export frontend (`torch.export`).")
 
 
 def profile_ane_placement(
@@ -312,7 +323,9 @@ def profile_ane_placement(
         }
         if deploy_target is not None:
             convert_kwargs["minimum_deployment_target"] = deploy_target
-        if hasattr(torch.jit, "ScriptModule") and isinstance(exported_prog, torch.jit.ScriptModule):
+        jit_mod = getattr(torch, "jit", None)
+        script_cls = getattr(jit_mod, "ScriptModule", None) if jit_mod is not None else None
+        if isinstance(script_cls, type) and isinstance(exported_prog, script_cls):
             convert_kwargs["inputs"] = [
                 ct.TensorType(name=f"in_{i}", shape=tuple(s), dtype=np.float32)
                 for i, s in enumerate(resolved_shapes)

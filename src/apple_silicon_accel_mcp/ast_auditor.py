@@ -5,11 +5,156 @@ from __future__ import annotations
 import ast
 import inspect
 import math
+import re
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from .hardware import compute_slc_micro_batch
+
+TORCH_2_16_GATE: tuple[int, int] = (2, 16)
+
+
+def _parse_torch_version(version: str | None) -> tuple[int, int]:
+    """Safely parse a PyTorch version string (including dev/rc/alpha/+local suffixes) into ``(major, minor)``.
+
+    Returns ``(0, 0)`` when ``version`` is missing or unparseable so version-gated checks
+    fail closed (treating unknown versions as ``< (2, 16)``).
+    """
+    if not version or not isinstance(version, str):
+        return (0, 0)
+    match = re.match(r"^\s*(\d+)\.(\d+)", version)
+    if not match:
+        return (0, 0)
+    return (int(match.group(1)), int(match.group(2)))
+
+
+def _detect_torch_version(torch_version: str | None = None) -> tuple[str | None, tuple[int, int]]:
+    """Resolve ``(raw_version_str, (major, minor))`` from explicit override or active ``torch.__version__``."""
+    if torch_version is not None:
+        return (torch_version, _parse_torch_version(torch_version))
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        try:
+            import torch as torch_mod  # type: ignore[import-not-found]
+        except Exception:
+            return (None, (0, 0))
+    raw = getattr(torch_mod, "__version__", None)
+    raw_str = str(raw) if raw is not None else None
+    return (raw_str, _parse_torch_version(raw_str))
+
+
+@dataclass(frozen=True)
+class MpsRuleSpec:
+    """Declarative metadata entry in the PyTorch MPS / Metal / ANE trap rule catalog."""
+
+    rule_id: str
+    severity: str
+    title: str
+    unconditional: bool = True
+    fixed_in_torch: str | None = None
+    native_metal_in_torch: str | None = None
+    summary: str = ""
+
+
+MPS_RULE_CATALOG: dict[str, MpsRuleSpec] = {
+    "MPS001": MpsRuleSpec(
+        rule_id="MPS001",
+        severity="CRITICAL",
+        title="Non-contiguous sliced Conv/Linear weight outer-stride corruption",
+        unconditional=True,
+        summary="Active across all PyTorch versions (including 2.16+); requires .contiguous() or auto_fix_contiguous=True.",
+    ),
+    "MPS002": MpsRuleSpec(
+        rule_id="MPS002",
+        severity="HIGH",
+        title="GroupNorm + torch.channels_last layout thrashing",
+        unconditional=True,
+        summary="Active across all PyTorch versions; MPS GroupNorm forces hidden NHWC <-> NCHW copies.",
+    ),
+    "MPS003": MpsRuleSpec(
+        rule_id="MPS003",
+        severity="MEDIUM",
+        title='Eager torch.autocast("mps", dtype=torch.bfloat16) cast ping-pong overhead',
+        unconditional=True,
+        summary="Active across all PyTorch versions on small/medium spatial models.",
+    ),
+    "MPS004": MpsRuleSpec(
+        rule_id="MPS004",
+        severity="HIGH",
+        title="Host-device synchronization stall inside loop or forward pass",
+        unconditional=True,
+        summary="Active across all PyTorch versions (.item(), .cpu(), .numpy(), bool(tensor), nonzero).",
+    ),
+    "MPS005": MpsRuleSpec(
+        rule_id="MPS005",
+        severity="HIGH",
+        title="Explicit float64 (FP64) incompatible with Metal / MPS / ANE",
+        unconditional=True,
+        summary="Active across all PyTorch versions; Apple Metal GPUs and ANE have no native FP64.",
+    ),
+    "MPS006": MpsRuleSpec(
+        rule_id="MPS006",
+        severity="LOW",
+        title="Pre-2.16 MPSGraph/fallback overhead on Attention, FFT, layer_norm backward, and LSTM",
+        unconditional=False,
+        native_metal_in_torch="2.16",
+        summary=(
+            "Migrated to native Metal kernels in PyTorch 2.16 (Attention ~2.44x M5 Pro / ~2.07x M3 Ultra, "
+            "FFT r2c ~2.27x / c2c ~1.64x, layer_norm backward ~3.45x, LSTM); no off-MPS warning in 2.16+."
+        ),
+    ),
+    "MPS007": MpsRuleSpec(
+        rule_id="MPS007",
+        severity="MEDIUM",
+        title="Pre-2.16 U-Net upsample forward layout regression (~5.6x slowdown vs 2.13)",
+        unconditional=False,
+        fixed_in_torch="2.16",
+        summary="U-Net F.interpolate / nn.Upsample forward layout regression resolved in PyTorch 2.16.",
+    ),
+    "MPS008": MpsRuleSpec(
+        rule_id="MPS008",
+        severity="HIGH",
+        title="Pre-2.16 stride-1 max_pool2d silent NaN swallowing on MPS",
+        unconditional=False,
+        fixed_in_torch="2.16",
+        summary="Stride-1 max_pool2d propagates NaN properly in PyTorch 2.16+; risk alert gated to < 2.16.",
+    ),
+    "MPS009": MpsRuleSpec(
+        rule_id="MPS009",
+        severity="MEDIUM",
+        title="Pre-2.16 incomplete MPS coverage under torch.use_deterministic_algorithms(True)",
+        unconditional=False,
+        fixed_in_torch="2.16",
+        summary=(
+            "PyTorch 2.16 covers MPS deterministic scatter_reduce, index_reduce, and "
+            "grid_sample / interpolate / pooling backward."
+        ),
+    ),
+    "MPS010": MpsRuleSpec(
+        rule_id="MPS010",
+        severity="MEDIUM",
+        title="Pre-2.16 32-bit reduction indexing truncation on large MPS tensors",
+        unconditional=False,
+        fixed_in_torch="2.16",
+        summary="64-bit reduction indexing restored in PyTorch 2.16 for norm/std/var and linalg.cross.",
+    ),
+    "SIMD001": MpsRuleSpec(
+        rule_id="SIMD001",
+        severity="LOW",
+        title="Unaligned Conv2d/Linear hidden width vs 32-channel Metal SIMD tile",
+        unconditional=True,
+        summary="Active across all PyTorch versions for 8x8 simdgroup_matrix and cache-line alignment.",
+    ),
+    "ANE001": MpsRuleSpec(
+        rule_id="ANE001",
+        severity="INFO",
+        title="nn.Linear inside Conv2d spatial module (Core ML ANE 1x1 Conv2d offload candidate)",
+        unconditional=True,
+        summary="Active across all PyTorch versions when targeting Core ML 16-Core ANE.",
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -25,6 +170,8 @@ class AuditFinding:
     title: str
     explanation: str
     deterministic_fix: str
+    fixed_in_torch: str | None = None
+    native_metal_in_torch: str | None = None
 
 
 _CONV_LINEAR_FUNCS: set[str] = {
@@ -49,6 +196,59 @@ _SYNC_METHODS: set[str] = {
     "item",
     "cpu",
     "numpy",
+}
+
+_NATIVE_METAL_2_16_OPS: dict[str, str] = {
+    "scaled_dot_product_attention": "Attention (~2.44x on M5 Pro, ~2.07x on M3 Ultra in PyTorch 2.16)",
+    "MultiheadAttention": "MultiheadAttention (~2.44x on M5 Pro, ~2.07x on M3 Ultra in PyTorch 2.16)",
+    "multi_head_attention_forward": "Attention (~2.44x on M5 Pro, ~2.07x on M3 Ultra in PyTorch 2.16)",
+    "fft": "FFT c2c (~1.64x native Metal kernel in PyTorch 2.16)",
+    "ifft": "FFT c2c (~1.64x native Metal kernel in PyTorch 2.16)",
+    "fft2": "2D FFT c2c (~1.64x native Metal kernel in PyTorch 2.16)",
+    "ifft2": "2D IFFT c2c (~1.64x native Metal kernel in PyTorch 2.16)",
+    "fftn": "N-D FFT c2c (~1.64x native Metal kernel in PyTorch 2.16)",
+    "ifftn": "N-D IFFT c2c (~1.64x native Metal kernel in PyTorch 2.16)",
+    "rfft": "FFT r2c (~2.27x native Metal kernel in PyTorch 2.16)",
+    "irfft": "IFFT c2r (~2.27x native Metal kernel in PyTorch 2.16)",
+    "rfft2": "2D FFT r2c (~2.27x native Metal kernel in PyTorch 2.16)",
+    "irfft2": "2D IFFT c2r (~2.27x native Metal kernel in PyTorch 2.16)",
+    "rfftn": "N-D FFT r2c (~2.27x native Metal kernel in PyTorch 2.16)",
+    "irfftn": "N-D IFFT c2r (~2.27x native Metal kernel in PyTorch 2.16)",
+    "LayerNorm": "LayerNorm backward (~3.45x native Metal kernel in PyTorch 2.16)",
+    "layer_norm": "layer_norm backward (~3.45x native Metal kernel in PyTorch 2.16)",
+    "LSTM": "LSTM (native Metal kernel in PyTorch 2.16)",
+    "lstm": "lstm (native Metal kernel in PyTorch 2.16)",
+}
+
+_UPSAMPLE_2_16_OPS: set[str] = {
+    "interpolate",
+    "Upsample",
+    "UpsamplingNearest2d",
+    "UpsamplingBilinear2d",
+}
+
+_DETERMINISTIC_2_16_GAP_OPS: set[str] = {
+    "scatter_reduce",
+    "scatter_reduce_",
+    "index_reduce",
+    "index_reduce_",
+    "grid_sample",
+    "interpolate",
+    "max_pool2d",
+    "avg_pool2d",
+    "adaptive_avg_pool2d",
+    "MaxPool2d",
+    "AvgPool2d",
+    "AdaptiveAvgPool2d",
+}
+
+_LARGE_REDUCTION_2_16_OPS: set[str] = {
+    "norm",
+    "vector_norm",
+    "matrix_norm",
+    "std",
+    "var",
+    "cross",
 }
 
 _SKIP_DIRS: set[str] = {
@@ -175,12 +375,56 @@ def _call_func_name(call: ast.Call) -> str | None:
     return None
 
 
+def _is_unit_int_constant(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+        and node.value == 1
+    )
+
+
+def _is_unit_stride_ast(node: ast.AST | None) -> bool:
+    if node is None:
+        return False
+    if _is_unit_int_constant(node):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List)) and node.elts:
+        return all(_is_unit_int_constant(elt) for elt in node.elts)
+    return False
+
+
+def _extract_max_pool2d_unit_stride(call: ast.Call, fname: str) -> bool:
+    """Return True when `F.max_pool2d` or `nn.MaxPool2d` resolves to `stride=1` / `(1, 1)`."""
+    kernel_idx = 1 if fname == "max_pool2d" else 0
+    stride_idx = 2 if fname == "max_pool2d" else 1
+
+    kernel_arg: ast.AST | None = call.args[kernel_idx] if len(call.args) > kernel_idx else None
+    stride_arg: ast.AST | None = call.args[stride_idx] if len(call.args) > stride_idx else None
+    for kw in call.keywords:
+        if kw.arg == "kernel_size":
+            kernel_arg = kw.value
+        elif kw.arg == "stride":
+            stride_arg = kw.value
+
+    if stride_arg is None or (isinstance(stride_arg, ast.Constant) and stride_arg.value is None):
+        stride_arg = kernel_arg
+    return _is_unit_stride_ast(stride_arg)
+
+
 class _PyTorchTrapVisitor(ast.NodeVisitor):
     """AST visitor scanning a Python file for MPS, Metal, and Core ML ANE traps."""
 
-    def __init__(self, file_label: str, source_lines: list[str]) -> None:
+    def __init__(
+        self,
+        file_label: str,
+        source_lines: list[str],
+        torch_version_tuple: tuple[int, int] = (0, 0),
+    ) -> None:
         self.file_label = file_label
         self.source_lines = source_lines
+        self.torch_version_tuple = torch_version_tuple
+        self._is_pre_2_16 = torch_version_tuple < TORCH_2_16_GATE
         self.findings: list[AuditFinding] = []
         self._loop_depth = 0
         self._non_contiguous_vars_stack: list[dict[str, int]] = [{}]
@@ -188,6 +432,8 @@ class _PyTorchTrapVisitor(ast.NodeVisitor):
         self._has_channels_last: list[int] = []
         self._class_has_conv2d: bool = False
         self._class_linear_nodes: list[ast.Call] = []
+        self._deterministic_algo_calls: list[ast.Call] = []
+        self._deterministic_gap_ops: list[tuple[str, int]] = []
 
     def _snippet(self, lineno: int) -> str:
         if 1 <= lineno <= len(self.source_lines):
@@ -202,9 +448,13 @@ class _PyTorchTrapVisitor(ast.NodeVisitor):
         title: str,
         explanation: str,
         deterministic_fix: str,
+        *,
+        fixed_in_torch: str | None = None,
+        native_metal_in_torch: str | None = None,
     ) -> None:
         lineno = getattr(node, "lineno", 1)
         col = getattr(node, "col_offset", 0)
+        spec = MPS_RULE_CATALOG.get(rule_id)
         self.findings.append(
             AuditFinding(
                 rule_id=rule_id,
@@ -216,6 +466,12 @@ class _PyTorchTrapVisitor(ast.NodeVisitor):
                 title=title,
                 explanation=explanation,
                 deterministic_fix=deterministic_fix,
+                fixed_in_torch=fixed_in_torch
+                if fixed_in_torch is not None
+                else (spec.fixed_in_torch if spec is not None else None),
+                native_metal_in_torch=native_metal_in_torch
+                if native_metal_in_torch is not None
+                else (spec.native_metal_in_torch if spec is not None else None),
             )
         )
 
@@ -409,6 +665,94 @@ class _PyTorchTrapVisitor(ast.NodeVisitor):
                     ),
                 )
 
+        # PyTorch < 2.16 version-gated checks (suppressed when detected PyTorch >= 2.16)
+        if self._is_pre_2_16 and fname is not None:
+            if fname in _NATIVE_METAL_2_16_OPS:
+                gain_desc = _NATIVE_METAL_2_16_OPS[fname]
+                self._add(
+                    rule_id="MPS006",
+                    severity="LOW",
+                    node=node,
+                    title=f"Pre-2.16 MPSGraph/fallback dispatch for `{fname}` (native Metal in PyTorch 2.16)",
+                    explanation=(
+                        f"On PyTorch < 2.16, `{fname}` incurs legacy MPSGraph or CPU fallback "
+                        f"overhead on MPS. PyTorch 2.16 migrated {gain_desc} to native Metal kernels."
+                    ),
+                    deterministic_fix=(
+                        "Upgrade to PyTorch >= 2.16 to run native Metal MPS kernels directly, "
+                        "or offload to MLX `mx.compile` if pinned to PyTorch < 2.16."
+                    ),
+                    native_metal_in_torch="2.16",
+                )
+
+            if fname in _UPSAMPLE_2_16_OPS:
+                self._add(
+                    rule_id="MPS007",
+                    severity="MEDIUM",
+                    node=node,
+                    title=f"Pre-2.16 MPS U-Net upsample forward layout regression (`{fname}`)",
+                    explanation=(
+                        f"`{fname}` suffered up to a ~5.6x forward layout performance regression "
+                        "on MPS prior to PyTorch 2.16 (compared against 2.13) on U-Net spatial paths."
+                    ),
+                    deterministic_fix=(
+                        "Upgrade to PyTorch >= 2.16 (fixed_in_torch='2.16') or enforce contiguous "
+                        "NCHW inputs before upsampling on PyTorch < 2.16."
+                    ),
+                    fixed_in_torch="2.16",
+                )
+
+            if fname in {"max_pool2d", "MaxPool2d"} and _extract_max_pool2d_unit_stride(node, fname):
+                self._add(
+                    rule_id="MPS008",
+                    severity="HIGH",
+                    node=node,
+                    title=f"Pre-2.16 MPS stride-1 `{fname}` can silently swallow NaN values",
+                    explanation=(
+                        f"On PyTorch < 2.16, MPS `{fname}` with `stride=1` can silently swallow "
+                        "NaN activations instead of propagating NaN, masking upstream numerical faults."
+                    ),
+                    deterministic_fix=(
+                        "Upgrade to PyTorch >= 2.16 (where stride-1 max_pool2d properly propagates NaN) "
+                        "or run explicit `torch.isnan(x).any()` parity assertions on PyTorch < 2.16."
+                    ),
+                    fixed_in_torch="2.16",
+                )
+
+            if fname == "use_deterministic_algorithms":
+                mode_arg: ast.AST | None = node.args[0] if node.args else None
+                for kw in node.keywords:
+                    if kw.arg == "mode":
+                        mode_arg = kw.value
+                is_disabled = (
+                    isinstance(mode_arg, ast.Constant)
+                    and isinstance(mode_arg.value, bool)
+                    and mode_arg.value is False
+                )
+                if not is_disabled:
+                    self._deterministic_algo_calls.append(node)
+
+            if fname in _DETERMINISTIC_2_16_GAP_OPS:
+                self._deterministic_gap_ops.append((fname, getattr(node, "lineno", 1)))
+
+            if fname in _LARGE_REDUCTION_2_16_OPS:
+                self._add(
+                    rule_id="MPS010",
+                    severity="MEDIUM",
+                    node=node,
+                    title=f"Pre-2.16 MPS 32-bit reduction indexing risk on large tensors (`{fname}`)",
+                    explanation=(
+                        f"On PyTorch < 2.16, MPS `{fname}` lacked full 64-bit reduction indexing "
+                        "for large tensors exceeding 2^31 - 1 elements. PyTorch 2.16 restored "
+                        "64-bit reduction indexing across `norm`/`std`/`var` and `linalg.cross`."
+                    ),
+                    deterministic_fix=(
+                        "Upgrade to PyTorch >= 2.16 for large-tensor (>2^31 - 1 elements) MPS "
+                        "reductions, or chunk outer axes on PyTorch < 2.16."
+                    ),
+                    fixed_in_torch="2.16",
+                )
+
         self.generic_visit(node)
 
     def _check_simd_alignment(
@@ -465,11 +809,43 @@ class _PyTorchTrapVisitor(ast.NodeVisitor):
                 )
             )
 
+        if self._is_pre_2_16 and self._deterministic_algo_calls:
+            det_node = self._deterministic_algo_calls[0]
+            gap_desc = (
+                ", ".join(f"{op} (line {ln})" for op, ln in self._deterministic_gap_ops[:4])
+                if self._deterministic_gap_ops
+                else "scatter_reduce, index_reduce, grid_sample/interpolate/pooling backward"
+            )
+            self._add(
+                rule_id="MPS009",
+                severity="MEDIUM",
+                node=det_node,
+                title="Pre-2.16 incomplete MPS deterministic coverage for `use_deterministic_algorithms(True)`",
+                explanation=(
+                    "On PyTorch < 2.16, `torch.use_deterministic_algorithms(True)` lacks deterministic "
+                    f"MPS implementations for {gap_desc}, raising RuntimeError or forcing CPU fallback. "
+                    "PyTorch 2.16 added deterministic MPS coverage for these operators."
+                ),
+                deterministic_fix=(
+                    "Upgrade to PyTorch >= 2.16 (fixed_in_torch='2.16'), or pass `warn_only=True` "
+                    "when pinned to PyTorch < 2.16."
+                ),
+                fixed_in_torch="2.16",
+            )
 
-def _audit_single_source(source_code: str, file_label: str) -> list[AuditFinding]:
+
+def _audit_single_source(
+    source_code: str,
+    file_label: str,
+    torch_version_tuple: tuple[int, int] = (0, 0),
+) -> list[AuditFinding]:
     tree = ast.parse(source_code, filename=file_label)
     lines = source_code.splitlines()
-    visitor = _PyTorchTrapVisitor(file_label=file_label, source_lines=lines)
+    visitor = _PyTorchTrapVisitor(
+        file_label=file_label,
+        source_lines=lines,
+        torch_version_tuple=torch_version_tuple,
+    )
     visitor.visit(tree)
     visitor.finalize_file_checks()
     return visitor.findings
@@ -479,6 +855,7 @@ def _run_optional_runtime_audit(
     target_path: str,
     entrypoint: str,
     input_shapes: list[list[int]],
+    torch_version: str | None = None,
 ) -> dict[str, Any]:
     """Execute one forward pass under `guard_mps_runtime` to catch cross-file dynamic traps."""
     try:
@@ -524,6 +901,7 @@ def _run_optional_runtime_audit(
             mod,
             fail_closed=False,
             only_inside_module_forward=(mod is not None),
+            torch_version=torch_version,
         ) as guard:
             _ = target_obj(*inputs)
     return guard.summary()
@@ -536,16 +914,21 @@ def audit_pytorch_mps_traps(
     estimated_slc_mib: float = 12.0,
     runtime_entrypoint: str | None = None,
     runtime_input_shapes: list[list[int]] | None = None,
+    *,
+    torch_version: str | None = None,
 ) -> dict[str, Any]:
     """Audit Python source or file/directory for PyTorch MPS, Metal, and Core ML ANE traps.
 
     When `target_path` (a `.py` script) and `runtime_entrypoint` are both provided, executes a
     live forward pass inside `guard_mps_runtime(..., fail_closed=False)` in addition to static
     AST analysis, catching cross-file or third-party dynamic weight-stride (`MPS001`), layout
-    (`MPS002`), implicit sync (`MPS004`), and `float64` (`MPS005`) traps.
+    (`MPS002`), implicit sync (`MPS004`), and `float64` (`MPS005`) traps, while applying
+    `(major, minor) >= (2, 16)` version gating to PyTorch 2.16 native-Metal / fixed items.
     """
     if not target_path and source_code is None:
         raise ValueError("Provide either target_path (file or directory) or source_code.")
+
+    _, parsed_torch_ver = _detect_torch_version(torch_version)
 
     all_findings: list[AuditFinding] = []
     scanned_files: list[str] = []
@@ -555,7 +938,13 @@ def audit_pytorch_mps_traps(
         label = target_path or "<inline_source>"
         scanned_files.append(label)
         try:
-            all_findings.extend(_audit_single_source(source_code, file_label=label))
+            all_findings.extend(
+                _audit_single_source(
+                    source_code,
+                    file_label=label,
+                    torch_version_tuple=parsed_torch_ver,
+                )
+            )
         except SyntaxError as exc:
             parse_errors.append({"file": label, "error": f"SyntaxError line {exc.lineno}: {exc.msg}"})
     else:
@@ -578,7 +967,13 @@ def audit_pytorch_mps_traps(
             scanned_files.append(rel_label)
             try:
                 text = py_file.read_text(encoding="utf-8")
-                all_findings.extend(_audit_single_source(text, file_label=rel_label))
+                all_findings.extend(
+                    _audit_single_source(
+                        text,
+                        file_label=rel_label,
+                        torch_version_tuple=parsed_torch_ver,
+                    )
+                )
             except SyntaxError as exc:
                 parse_errors.append(
                     {"file": rel_label, "error": f"SyntaxError line {exc.lineno}: {exc.msg}"}
@@ -616,6 +1011,7 @@ def audit_pytorch_mps_traps(
             target_path=target_path,
             entrypoint=runtime_entrypoint,
             input_shapes=runtime_input_shapes or [[2, 4, 32, 32]],
+            torch_version=torch_version,
         )
         rt = result["runtime_guard"]
         if rt.get("status") == "FAIL":
