@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 from pathlib import Path
 
-import tomllib
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover - Python 3.10 compatibility (PEP 680 landed in 3.11)
+    import tomli as tomllib  # type: ignore[import-not-found]
 
 import apple_silicon_accel_mcp
 
@@ -25,6 +29,19 @@ class TestReleaseContracts(unittest.TestCase):
         self.assertIn("LICENSE", pyproject["project"].get("license-files", []))
         for clf in pyproject["project"].get("classifiers", []):
             self.assertFalse(clf.startswith("License ::"), f"Deprecated PEP 639 license classifier: {clf}")
+
+        # Python 3.10 CI compatibility contract (`tomllib` is Python 3.11+ only)
+        dev_deps = pyproject["project"]["optional-dependencies"]["dev"]
+        self.assertTrue(
+            any("tomli" in dep and "3.11" in dep for dep in dev_deps),
+            "dev dependencies must include tomli marker for Python < 3.11",
+        )
+        for test_file in (ROOT / "tests").glob("test_*.py"):
+            src = test_file.read_text(encoding="utf-8")
+            self.assertIsNone(
+                re.search(r"^import\s+tomllib\b", src, flags=re.MULTILINE),
+                f"{test_file.name} has unguarded top-level `import tomllib` breaking Python 3.10",
+            )
 
         self.assertTrue(
             (ROOT / "src" / "apple_silicon_accel_mcp" / "py.typed").is_file(),

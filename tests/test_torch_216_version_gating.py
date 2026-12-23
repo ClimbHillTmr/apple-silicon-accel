@@ -287,6 +287,24 @@ class TestRuntimeGuardVersionMocking(unittest.TestCase):
         exported = _export_pytorch_for_coreml(torch, mod, sample)
         self.assertTrue(hasattr(exported, "graph_module"))
 
+    def test_hardware_smoke_gate_skips_virtualized_paravirtual_mps_runner(self) -> None:
+        smoke_case = TestMps216HardwareGuardSmoke(
+            "test_mps_max_pool2d_stride1_propagates_nan_in_torch_2_16_plus"
+        )
+        with (
+            patch.object(torch, "__version__", "2.16.0"),
+            patch.object(torch.backends.mps, "is_available", return_value=True),
+            patch.object(
+                torch.backends.mps,
+                "get_name",
+                return_value="Apple Paravirtual device",
+                create=True,
+            ),
+        ):
+            with self.assertRaises(unittest.SkipTest) as skip_ctx:
+                smoke_case._require_mps_and_torch_2_16()
+            self.assertIn("Paravirtual", str(skip_ctx.exception))
+
 
 @unittest.skipUnless(_HAS_TORCH, "PyTorch required for MPS 2.16+ hardware smoke tests")
 class TestMps216HardwareGuardSmoke(unittest.TestCase):
@@ -300,6 +318,14 @@ class TestMps216HardwareGuardSmoke(unittest.TestCase):
         if not torch.backends.mps.is_available():
             self.skipTest(
                 "MPS IOAccelerator unavailable in current process (Seatbelt sandbox or non-Mac CI)."
+            )
+        get_name_fn = getattr(torch.backends.mps, "get_name", None)
+        mps_device_name = str(get_name_fn()) if callable(get_name_fn) else ""
+        if "paravirtual" in mps_device_name.lower():
+            self.skipTest(
+                f"Physical Apple Silicon GPU (MTLGPUFamilyApple7+ / M1-M5) required for native "
+                f"Metal 2.16 pooling & atomic<float> deterministic backward smoke checks; "
+                f"skipping on virtualized runner GPU '{mps_device_name}'."
             )
 
     def test_mps_max_pool2d_stride1_propagates_nan_in_torch_2_16_plus(self) -> None:
